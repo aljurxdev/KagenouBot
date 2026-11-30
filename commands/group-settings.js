@@ -17,9 +17,9 @@ const style = (headerText, headerSymbol, bodyText) =>
   AuroraBetaStyler.styleOutput({
     headerText,
     headerSymbol,
-    headerStyle: "bold",
+    headerStyle: "sanSerif",
     bodyText,
-    bodyStyle: "bold",
+    bodyStyle: "sanSerif",
     footerText: footer,
   });
 
@@ -57,22 +57,29 @@ const fetchName = (api, threadID) =>
     }
   });
 
-const isBotAdmin = async (api, threadID) => {
+const getGroupAdminIDs = async (api, threadID) => {
   try {
     const info = await callApi((cb) => api.getThreadInfo(threadID, cb));
-    const adminIDs = (info.adminIDs || []).map((a) => String(a && typeof a === "object" ? a.id : a));
-    return adminIDs.includes(String(api.getCurrentUserID()));
-  } catch {
+    return (info.adminIDs || []).map((a) => String(a && typeof a === "object" ? a.id : a));
+  } catch (err) {
+    log(`Could not read adminIDs for ${threadID}: ${err?.message || err}`);
     return null;
   }
 };
 
-const reportFailure = async (api, threadID, header, what, err) => {
+const isAuthorized = async (api, threadID, author) => {
+  if (String(author) === String(api.getCurrentUserID())) return true;
+
+  const adminIDs = await getGroupAdminIDs(api, threadID);
+  if (!adminIDs) return true;
+
+  return adminIDs.includes(String(author));
+};
+
+const reportFailure = (api, threadID, header, what, err) => {
   console.error(`[group-settings] Could not restore ${what}: ${err?.message || err}`);
-  const botAdmin = await isBotAdmin(api, threadID);
-  const hint = botAdmin === false ? "\nThe bot is not a group admin. Make the bot an admin so it can restore it." : "";
   api.sendMessage(
-    style(header, "⚠️", `Unauthorized ${what} change detected, but it could not be restored.${hint}`),
+    style(header, "⚠️", `Unauthorized ${what} change detected, but it could not be restored.\n${String(err?.message || err).slice(0, 150)}`),
     threadID
   );
 };
@@ -164,14 +171,47 @@ const ensure = async (api, col, threadID) => {
 
 const save = async (col, threadID, fields) => {
   const existing = (await col.findOne({ threadID })) || {};
-  const { _id, ...rest } = existing;
+  const { _id, photo, ...rest } = existing;
   const next = { name: "", locked: false, ...rest, ...fields };
   await col.deleteOne({ threadID });
   await col.insertOne({ ...next, threadID, updatedAt: new Date() });
   cache.set(threadID, { name: next.name, locked: next.locked });
 };
 
-const savePhoto = async (api, col, threadID, eventData) => {
+const writePhoto = async (photoCol, threadID, photo) => {
+  try {
+    await photoCol.updateOne(
+      { threadID },
+      { $set: { threadID, photo, updatedAt: new Date() } },
+      { upsert: true }
+    );
+    const check = await photoCol.findOne({ threadID });
+    if (check && check.photo) return true;
+    log("updateOne did not persist the photo, retrying with insertOne");
+  } catch (err) {
+    log(`updateOne failed: ${err?.message || err}`);
+  }
+
+  try {
+    await photoCol.deleteOne({ threadID });
+    await photoCol.insertOne({ threadID, photo, updatedAt: new Date() });
+    const check = await photoCol.findOne({ threadID });
+    if (check && check.photo) return true;
+    log(`Read back after insertOne: ${check ? Object.keys(check).join(", ") : "no document"}`);
+  } catch (err) {
+    log(`insertOne failed: ${err?.message || err}`);
+  }
+
+  return false;
+};
+
+const readPhoto = async (photoCol, threadID) => {
+  const doc = await photoCol.findOne({ threadID });
+  return (doc && doc.photo) || "";
+};
+
+const savePhoto = async (api, database, threadID, eventData) => {
+  const photoCol = database.db("threadPhotos");
   const urls = [];
 
   const fromEvent = await urlFromEvent(api, eventData);
@@ -198,11 +238,9 @@ const savePhoto = async (api, col, threadID, eventData) => {
         return { ok: false, reason: "The photo is too large to store." };
       }
 
-      await save(col, threadID, { photo });
-
-      const check = await col.findOne({ threadID });
-      if (!check || !check.photo) {
-        return { ok: false, reason: "The photo was saved but could not be read back from MongoDB." };
+      const stored = await writePhoto(photoCol, threadID, photo);
+      if (!stored) {
+        return { ok: false, reason: "The photo downloaded but MongoDB did not keep it. Check the bot logs." };
       }
 
       const kb = Math.round((photo.length * 0.75) / 1024);
@@ -217,11 +255,11 @@ const savePhoto = async (api, col, threadID, eventData) => {
   return { ok: false, reason: `Download failed (${lastError}).` };
 };
 
-const restorePhoto = async (api, col, threadID) => {
-  const doc = await col.findOne({ threadID });
-  if (!doc || !doc.photo) return false;
+const restorePhoto = async (api, database, threadID) => {
+  const photo = await readPhoto(database.db("threadPhotos"), threadID);
+  if (!photo) return false;
 
-  const buffer = Buffer.from(doc.photo, "base64");
+  const buffer = Buffer.from(photo, "base64");
   const filePath = path.join(process.cwd(), `groupphoto_${threadID}_${Date.now()}${extFromBuffer(buffer)}`);
 
   try {
@@ -238,7 +276,7 @@ const restorePhoto = async (api, col, threadID) => {
 module.exports = {
   config: {
     name: "group-settings",
-    description: "Lock the thread name and group photo. Names are auto-saved to MongoDB.",
+    description: "Lock the thread name and group photo. Only group admins can change them.",
     usage: "/group-settings <on/off/status>",
     role: 4,
     cooldown: 5,
@@ -247,7 +285,7 @@ module.exports = {
 
   handleEvent: true,
 
-  async handleEvent({ api, event, db, admins }) {
+  async handleEvent({ api, event, db }) {
     const { threadID, logMessageType, logMessageData, author } = event;
     const database = db || global.db;
     if (!threadID || !database) return;
@@ -256,23 +294,20 @@ module.exports = {
       const col = database.db("threadNames");
       const record = await ensure(api, col, threadID);
 
-      const adminList = (admins || global.admins || []).map(String);
-      const authorized =
-        String(author) === String(api.getCurrentUserID()) || adminList.includes(String(author));
-
       if (logMessageType === "log:thread-image") {
-        log(`Photo change in ${threadID} by ${author} (locked: ${record.locked}, authorized: ${authorized})`);
-
         if (!record.locked) return;
 
+        const authorized = await isAuthorized(api, threadID, author);
+        log(`Photo change in ${threadID} by ${author} (authorized: ${authorized})`);
+
         if (authorized) {
-          const result = await savePhoto(api, col, threadID, logMessageData);
+          const result = await savePhoto(api, database, threadID, logMessageData);
           if (!result.ok) log(`Could not update the saved photo: ${result.reason}`);
           return;
         }
 
         try {
-          const restored = await restorePhoto(api, col, threadID);
+          const restored = await restorePhoto(api, database, threadID);
 
           if (restored) {
             api.sendMessage(
@@ -290,7 +325,7 @@ module.exports = {
             );
           }
         } catch (err) {
-          await reportFailure(api, threadID, "Photo Lock", "group photo", err);
+          reportFailure(api, threadID, "Photo Lock", "group photo", err);
         }
         return;
       }
@@ -316,15 +351,20 @@ module.exports = {
 
       const newName = logMessageData?.name ?? "";
 
-      if (record.locked && !authorized) {
-        api.setTitle(record.name, threadID, async (err) => {
-          if (err) return reportFailure(api, threadID, "Name Lock", "thread name", err);
-          api.sendMessage(
-            style("Name Lock", "🔒", "Unauthorized thread name change detected. The name has been restored."),
-            threadID
-          );
-        });
-        return;
+      if (record.locked) {
+        const authorized = await isAuthorized(api, threadID, author);
+        log(`Name change in ${threadID} by ${author} (authorized: ${authorized})`);
+
+        if (!authorized) {
+          api.setTitle(record.name, threadID, (err) => {
+            if (err) return reportFailure(api, threadID, "Name Lock", "thread name", err);
+            api.sendMessage(
+              style("Name Lock", "🔒", "Unauthorized thread name change detected. The name has been restored."),
+              threadID
+            );
+          });
+          return;
+        }
       }
 
       await save(col, threadID, { name: newName });
@@ -360,16 +400,8 @@ module.exports = {
         const record = await ensure(api, col, threadID);
         const currentName = (await fetchName(api, threadID)) || record.name;
 
-        const photo = await savePhoto(api, col, threadID, null);
+        const photo = await savePhoto(api, db, threadID, null);
         await save(col, threadID, { name: currentName, locked: true });
-
-        const botAdmin = await isBotAdmin(api, threadID);
-        const adminLine =
-          botAdmin === true
-            ? "Bot admin: Yes"
-            : botAdmin === false
-              ? "Bot admin: No. Make the bot a group admin so it can restore the name and photo."
-              : "Bot admin: Could not check";
 
         return api.sendMessage(
           style(
@@ -377,7 +409,7 @@ module.exports = {
             "🔒",
             `Group lock is now ON.\nThread name: ${currentName || "None"}\nGroup photo: ${
               photo.ok ? `Saved to MongoDB (${photo.kb} KB)` : `Not saved. ${photo.reason}`
-            }\n${adminLine}`
+            }\nOnly group admins can change the name or photo. Changes by other members are restored.`
           ),
           threadID,
           messageID
@@ -386,7 +418,8 @@ module.exports = {
 
       if (action === "off") {
         await ensure(api, col, threadID);
-        await save(col, threadID, { locked: false, photo: "" });
+        await save(col, threadID, { locked: false });
+        await db.db("threadPhotos").deleteOne({ threadID });
         return api.sendMessage(
           style("Group Settings", "🔓", "Group lock is now OFF. Name changes are still saved automatically."),
           threadID,
@@ -396,16 +429,15 @@ module.exports = {
 
       if (action === "status") {
         const record = await ensure(api, col, threadID);
-        const doc = await col.findOne({ threadID });
-        const kb = doc && doc.photo ? Math.round((doc.photo.length * 0.75) / 1024) : 0;
-        const botAdmin = await isBotAdmin(api, threadID);
+        const photo = await readPhoto(db.db("threadPhotos"), threadID);
+        const kb = photo ? Math.round((photo.length * 0.75) / 1024) : 0;
         return api.sendMessage(
           style(
             "Group Settings",
             "📌",
             `Lock: ${record.locked ? "ON" : "OFF"}\nSaved name: ${record.name || "None"}\nSaved photo: ${
               kb ? `Yes (${kb} KB)` : "None"
-            }\nBot admin: ${botAdmin === true ? "Yes" : botAdmin === false ? "No" : "Unknown"}`
+            }`
           ),
           threadID,
           messageID
