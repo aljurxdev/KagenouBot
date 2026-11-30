@@ -6,10 +6,22 @@ const AuroraBetaStyler = require(path.join(__dirname, "..", "core", "plugins", "
 
 const footer = "Developed by: **Aljur Pogoy**";
 const TIMEOUT = 30000;
+const POLL_INTERVAL = 15000;
+const RESTORE_COOLDOWN = 90 * 1000;
+const RETRY_DELAY = 5 * 60 * 1000;
 const MAX_PHOTO_BASE64 = 8 * 1024 * 1024;
 const IMAGE_KEYS = ["imageSrc", "imageURL", "imageUrl", "threadImage", "image", "picture", "pictureUrl"];
+const QUIET_TYPES = ["message", "message_reply", "typ", "presence", "read_receipt", "read", "message_reaction"];
+
 const cache = new Map();
 const checked = new Set();
+const debugThreads = new Set();
+const busy = new Set();
+const restoreCooldown = new Map();
+const retryAfter = new Map();
+const latest = { api: null, database: null };
+let poller = null;
+let polling = false;
 
 const log = (message) => console.log(`[group-settings] ${message}`);
 
@@ -22,6 +34,12 @@ const style = (headerText, headerSymbol, bodyText) =>
     bodyStyle: "sanSerif",
     footerText: footer,
   });
+
+const isPhotoChange = (event) => {
+  const type = String(event.logMessageType || "");
+  const body = String(event.logMessageBody || "");
+  return /image|photo|picture/i.test(type) || /changed the group (photo|image|picture)/i.test(body);
+};
 
 const callApi = (fn) =>
   new Promise((resolve, reject) => {
@@ -57,10 +75,13 @@ const fetchName = (api, threadID) =>
     }
   });
 
+const adminIDsOf = (info) =>
+  ((info && info.adminIDs) || []).map((a) => String(a && typeof a === "object" ? a.id : a));
+
 const getGroupAdminIDs = async (api, threadID) => {
   try {
     const info = await callApi((cb) => api.getThreadInfo(threadID, cb));
-    return (info.adminIDs || []).map((a) => String(a && typeof a === "object" ? a.id : a));
+    return adminIDsOf(info);
   } catch (err) {
     log(`Could not read adminIDs for ${threadID}: ${err?.message || err}`);
     return null;
@@ -110,6 +131,15 @@ const findImageUrl = (info) => {
   return "";
 };
 
+const keyOf = (url) => {
+  if (!url) return "";
+  try {
+    return new URL(url).pathname.split("/").pop() || "";
+  } catch {
+    return String(url).split("?")[0].split("/").pop() || "";
+  }
+};
+
 const urlFromEvent = async (api, data) => {
   if (!data || typeof data !== "object") return "";
 
@@ -127,15 +157,6 @@ const urlFromEvent = async (api, data) => {
   }
 
   return "";
-};
-
-const fetchPhotoURL = async (api, threadID) => {
-  const info = await callApi((cb) => api.getThreadInfo(threadID, cb));
-  const url = findImageUrl(info);
-  if (!url) {
-    log(`getThreadInfo has no image URL for ${threadID}. Keys: ${Object.keys(info || {}).join(", ")}`);
-  }
-  return url;
 };
 
 const downloadImage = async (url) => {
@@ -178,11 +199,11 @@ const save = async (col, threadID, fields) => {
   cache.set(threadID, { name: next.name, locked: next.locked });
 };
 
-const writePhoto = async (photoCol, threadID, photo) => {
+const writePhoto = async (photoCol, threadID, photo, key) => {
   try {
     await photoCol.updateOne(
       { threadID },
-      { $set: { threadID, photo, updatedAt: new Date() } },
+      { $set: { threadID, photo, key, updatedAt: new Date() } },
       { upsert: true }
     );
     const check = await photoCol.findOne({ threadID });
@@ -194,7 +215,7 @@ const writePhoto = async (photoCol, threadID, photo) => {
 
   try {
     await photoCol.deleteOne({ threadID });
-    await photoCol.insertOne({ threadID, photo, updatedAt: new Date() });
+    await photoCol.insertOne({ threadID, photo, key, updatedAt: new Date() });
     const check = await photoCol.findOne({ threadID });
     if (check && check.photo) return true;
     log(`Read back after insertOne: ${check ? Object.keys(check).join(", ") : "no document"}`);
@@ -205,24 +226,30 @@ const writePhoto = async (photoCol, threadID, photo) => {
   return false;
 };
 
-const readPhoto = async (photoCol, threadID) => {
-  const doc = await photoCol.findOne({ threadID });
-  return (doc && doc.photo) || "";
+const setPhotoKey = async (photoCol, threadID, key) => {
+  try {
+    await photoCol.updateOne({ threadID }, { $set: { key, updatedAt: new Date() } });
+  } catch (err) {
+    log(`Could not update the photo key: ${err?.message || err}`);
+  }
 };
 
 const savePhoto = async (api, database, threadID, eventData) => {
   const photoCol = database.db("threadPhotos");
-  const urls = [];
 
-  const fromEvent = await urlFromEvent(api, eventData);
-  if (fromEvent) urls.push(fromEvent);
-
+  let infoUrl = "";
   try {
-    const fromInfo = await fetchPhotoURL(api, threadID);
-    if (fromInfo && !urls.includes(fromInfo)) urls.push(fromInfo);
+    const info = await callApi((cb) => api.getThreadInfo(threadID, cb));
+    infoUrl = findImageUrl(info);
+    if (!infoUrl) {
+      log(`getThreadInfo has no image URL for ${threadID}. Keys: ${Object.keys(info || {}).join(", ")}`);
+    }
   } catch (err) {
     log(`getThreadInfo failed: ${err?.message || err}`);
   }
+
+  const eventUrl = eventData ? await urlFromEvent(api, eventData) : "";
+  const urls = [eventUrl, infoUrl].filter((url, index, all) => url && all.indexOf(url) === index);
 
   if (urls.length === 0) {
     return { ok: false, reason: "No photo URL found. The group may not have a photo." };
@@ -238,7 +265,7 @@ const savePhoto = async (api, database, threadID, eventData) => {
         return { ok: false, reason: "The photo is too large to store." };
       }
 
-      const stored = await writePhoto(photoCol, threadID, photo);
+      const stored = await writePhoto(photoCol, threadID, photo, keyOf(infoUrl) || keyOf(url));
       if (!stored) {
         return { ok: false, reason: "The photo downloaded but MongoDB did not keep it. Check the bot logs." };
       }
@@ -256,15 +283,16 @@ const savePhoto = async (api, database, threadID, eventData) => {
 };
 
 const restorePhoto = async (api, database, threadID) => {
-  const photo = await readPhoto(database.db("threadPhotos"), threadID);
-  if (!photo) return false;
+  const doc = await database.db("threadPhotos").findOne({ threadID });
+  if (!doc || !doc.photo) return false;
 
-  const buffer = Buffer.from(photo, "base64");
+  const buffer = Buffer.from(doc.photo, "base64");
   const filePath = path.join(process.cwd(), `groupphoto_${threadID}_${Date.now()}${extFromBuffer(buffer)}`);
 
   try {
     fs.writeFileSync(filePath, buffer);
     await callApi((cb) => api.changeGroupImage(fs.createReadStream(filePath), threadID, cb));
+    restoreCooldown.set(threadID, Date.now() + RESTORE_COOLDOWN);
     return true;
   } finally {
     try {
@@ -273,11 +301,102 @@ const restorePhoto = async (api, database, threadID) => {
   }
 };
 
+const checkPhoto = async (api, database, threadID) => {
+  if (busy.has(threadID) || (retryAfter.get(threadID) || 0) > Date.now()) return;
+
+  const photoCol = database.db("threadPhotos");
+  const saved = await photoCol.findOne({ threadID });
+  if (!saved || !saved.photo) return;
+
+  busy.add(threadID);
+
+  try {
+    const info = await callApi((cb) => api.getThreadInfo(threadID, cb));
+    const key = keyOf(findImageUrl(info));
+    if (!key) return;
+
+    if (!saved.key) {
+      await setPhotoKey(photoCol, threadID, key);
+      return;
+    }
+
+    if (key === saved.key) return;
+
+    const botID = String(api.getCurrentUserID());
+    const snippet = String(info.snippet || "");
+    const actor =
+      /changed the group (photo|image|picture)/i.test(snippet) && info.snippetSender
+        ? String(info.snippetSender)
+        : "";
+
+    log(`imageSrc changed in ${threadID} (actor: ${actor || "unknown"})`);
+
+    const cooling = (restoreCooldown.get(threadID) || 0) > Date.now();
+
+    if (actor === botID || (cooling && !actor)) {
+      await setPhotoKey(photoCol, threadID, key);
+      return;
+    }
+
+    if (actor && adminIDsOf(info).includes(actor)) {
+      const result = await savePhoto(api, database, threadID, null);
+      if (!result.ok) log(`Could not update the saved photo: ${result.reason}`);
+      return;
+    }
+
+    try {
+      const restored = await restorePhoto(api, database, threadID);
+      if (restored) {
+        api.sendMessage(
+          style("Photo Lock", "🔒", "Unauthorized group photo change detected. The photo has been restored."),
+          threadID
+        );
+      }
+    } catch (err) {
+      retryAfter.set(threadID, Date.now() + RETRY_DELAY);
+      reportFailure(api, threadID, "Photo Lock", "group photo", err);
+    }
+  } catch (err) {
+    log(`Photo check failed for ${threadID}: ${err?.message || err}`);
+  } finally {
+    busy.delete(threadID);
+  }
+};
+
+const pollThreads = async () => {
+  if (polling || !latest.api || !latest.database) return;
+  polling = true;
+
+  try {
+    const docs = await latest.database.db("threadNames").find({}).toArray();
+
+    for (const doc of docs) {
+      if (!doc.locked) continue;
+      await checkPhoto(latest.api, latest.database, String(doc.threadID));
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+  } catch (err) {
+    log(`Poll error: ${err?.message || err}`);
+  } finally {
+    polling = false;
+  }
+};
+
+const startPoller = (api, database) => {
+  latest.api = api;
+  latest.database = database;
+
+  if (!poller) {
+    poller = setInterval(pollThreads, POLL_INTERVAL);
+    if (poller.unref) poller.unref();
+  }
+};
+
 module.exports = {
   config: {
     name: "group-settings",
     description: "Lock the thread name and group photo. Only group admins can change them.",
-    usage: "/group-settings <on/off/status>",
+    usage: "/group-settings <on/off/status/debug>",
     role: 4,
     cooldown: 5,
     aliases: ["group-settings", "groupsettings", "anti-thread", "antithread", "namelock", "antiphoto"],
@@ -290,21 +409,41 @@ module.exports = {
     const database = db || global.db;
     if (!threadID || !database) return;
 
+    startPoller(api, database);
+
     try {
       const col = database.db("threadNames");
       const record = await ensure(api, col, threadID);
 
-      if (logMessageType === "log:thread-image") {
+      if (debugThreads.has(threadID) && !QUIET_TYPES.includes(String(event.type))) {
+        const dataKeys =
+          logMessageData && typeof logMessageData === "object" ? Object.keys(logMessageData).join(", ") : "none";
+        api.sendMessage(
+          style(
+            "Group Debug",
+            "🛠️",
+            `type: ${event.type}\nlogMessageType: ${logMessageType || "none"}\nauthor: ${author || "none"}\nbody: ${String(
+              event.logMessageBody || "none"
+            ).slice(0, 120)}\ndata keys: ${dataKeys}`
+          ),
+          threadID
+        );
+      }
+
+      if (isPhotoChange(event)) {
         if (!record.locked) return;
 
         const authorized = await isAuthorized(api, threadID, author);
-        log(`Photo change in ${threadID} by ${author} (authorized: ${authorized})`);
+        log(`Photo change event in ${threadID} by ${author} (authorized: ${authorized})`);
 
         if (authorized) {
           const result = await savePhoto(api, database, threadID, logMessageData);
           if (!result.ok) log(`Could not update the saved photo: ${result.reason}`);
           return;
         }
+
+        if (busy.has(threadID)) return;
+        busy.add(threadID);
 
         try {
           const restored = await restorePhoto(api, database, threadID);
@@ -326,6 +465,8 @@ module.exports = {
           }
         } catch (err) {
           reportFailure(api, threadID, "Photo Lock", "group photo", err);
+        } finally {
+          busy.delete(threadID);
         }
         return;
       }
@@ -393,6 +534,8 @@ module.exports = {
       );
     }
 
+    startPoller(api, db);
+
     const col = db.db("threadNames");
 
     try {
@@ -429,8 +572,8 @@ module.exports = {
 
       if (action === "status") {
         const record = await ensure(api, col, threadID);
-        const photo = await readPhoto(db.db("threadPhotos"), threadID);
-        const kb = photo ? Math.round((photo.length * 0.75) / 1024) : 0;
+        const doc = await db.db("threadPhotos").findOne({ threadID });
+        const kb = doc && doc.photo ? Math.round((doc.photo.length * 0.75) / 1024) : 0;
         return api.sendMessage(
           style(
             "Group Settings",
@@ -444,8 +587,36 @@ module.exports = {
         );
       }
 
+      if (action === "debug") {
+        const mode = args[1]?.toLowerCase();
+
+        if (mode === "on") {
+          debugThreads.add(threadID);
+          return api.sendMessage(
+            style("Group Debug", "🛠️", "Debug is ON for this group. The bot will show every group event it receives, such as name or photo changes."),
+            threadID,
+            messageID
+          );
+        }
+
+        if (mode === "off") {
+          debugThreads.delete(threadID);
+          return api.sendMessage(style("Group Debug", "🛠️", "Debug is now OFF."), threadID, messageID);
+        }
+
+        return api.sendMessage(
+          style("Group Debug", "📌", "Usage:\n• /group-settings debug on\n• /group-settings debug off"),
+          threadID,
+          messageID
+        );
+      }
+
       return api.sendMessage(
-        style("Group Settings", "📌", "Usage:\n• /group-settings on\n• /group-settings off\n• /group-settings status"),
+        style(
+          "Group Settings",
+          "📌",
+          "Usage:\n• /group-settings on\n• /group-settings off\n• /group-settings status\n• /group-settings debug on|off"
+        ),
         threadID,
         messageID
       );
