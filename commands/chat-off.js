@@ -1,7 +1,13 @@
 const AuroraBetaStyler = require("@aurora/styler");
 
-/* Updated by aljurx */
 const cache = new Map();
+const adminCache = new Map();
+const failNotice = new Map();
+
+const ADMIN_TTL = 60 * 1000;
+const NOTICE_DELAY = 60 * 1000;
+const TIMEOUT = 15000;
+
 const style = (header, body, symbol, footer = "Developed by: **Aljur Pogoy**") =>
   AuroraBetaStyler.styleOutput({
     headerText: header,
@@ -12,20 +18,62 @@ const style = (header, body, symbol, footer = "Developed by: **Aljur Pogoy**") =
     footerText: footer,
   });
 
-const getUserRole = (uid) => {
-  uid = String(uid);
-  if (!global.config) return 0;
+const callApi = (fn) =>
+  new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      const err = new Error("Request timed out.");
+      err.timeout = true;
+      reject(err);
+    }, TIMEOUT);
 
-  const developers = (global.config.developers || []).map(String);
-  const admins = (global.config.admins || []).map(String);
-  const moderators = (global.config.moderators || []).map(String);
-  const vips = (global.config.vips || []).map(String);
+    const done = (err, value) => {
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(value);
+    };
 
-  if (developers.includes(uid)) return 4;
-  if (admins.includes(uid)) return 3;
-  if (moderators.includes(uid)) return 2;
-  if (vips.includes(uid)) return 1;
-  return 0;
+    try {
+      const result = fn(done);
+      if (result && typeof result.then === "function") {
+        result.then(
+          (value) => done(null, value),
+          (err) => done(err || new Error("Request failed."))
+        );
+      }
+    } catch (err) {
+      done(err);
+    }
+  });
+
+const getAdminIDs = async (api, threadID, force = false) => {
+  const hit = adminCache.get(threadID);
+  if (!force && hit && Date.now() - hit.at < ADMIN_TTL) return hit.ids;
+
+  try {
+    const info = await callApi((cb) => api.getThreadInfo(threadID, cb));
+    const ids = ((info && info.adminIDs) || []).map((a) => String(a && typeof a === "object" ? a.id : a));
+
+    if (ids.length === 0) {
+      console.error(`Chat-Off: no adminIDs found for ${threadID}, skipping.`);
+      return null;
+    }
+
+    adminCache.set(threadID, { ids, at: Date.now() });
+    return ids;
+  } catch (err) {
+    console.error(`Chat-Off: could not read adminIDs for ${threadID}: ${err.message}`);
+    return null;
+  }
+};
+
+const isGroupAdmin = async (api, threadID, uid) => {
+  const id = String(uid);
+
+  const cached = await getAdminIDs(api, threadID);
+  if (cached && cached.includes(id)) return true;
+
+  const fresh = await getAdminIDs(api, threadID, true);
+  return fresh ? fresh.includes(id) : null;
 };
 
 const isEnabled = async (col, threadID) => {
@@ -45,23 +93,15 @@ const setEnabled = async (col, threadID, enabled) => {
 module.exports = {
   config: {
     name: "chat-off",
-    description: "Disable chat for members. Non-authorized users will be kicked if they chat.",
+    description: "Disable chat for members. Only group admins can chat. Everyone else is kicked if they chat.",
     usage: "chat-off [on|off]",
     category: "System ⚡",
-    role: 1,
+    role: 4,
     nonPrefix: false,
   },
 
   run: async ({ api, event, args, db }) => {
-    const { threadID, messageID, senderID } = event;
-
-    if (getUserRole(senderID) < 1) {
-      return api.sendMessage(
-        style("Chat-Off", "You don't have permission to use this command.", "❌"),
-        threadID,
-        messageID
-      );
-    }
+    const { threadID, messageID } = event;
 
     if (!db) {
       return api.sendMessage(
@@ -78,7 +118,11 @@ module.exports = {
       if (action === "on") {
         await setEnabled(col, threadID, true);
         return api.sendMessage(
-          style("Chat-Off", "Chat is now disabled. Only VIPs, moderators, admins, and developers can chat. Anyone else who sends a message will be kicked.", "🚫"),
+          style(
+            "Chat-Off",
+            "Chat is now disabled. Only the group admins can chat. Anyone else who sends a message will be kicked.",
+            "🚫"
+          ),
           threadID,
           messageID
         );
@@ -114,7 +158,6 @@ module.exports = {
     if (!body && !(attachments && attachments.length)) return;
     if (!senderID) return;
     if (String(senderID) === String(api.getCurrentUserID())) return;
-    if (getUserRole(senderID) > 0) return;
 
     const database = db || global.db;
     if (!database) return;
@@ -123,8 +166,32 @@ module.exports = {
       const col = database.db("chatOffThreads");
       if (!(await isEnabled(col, threadID))) return;
 
+      const admin = await isGroupAdmin(api, threadID, senderID);
+      if (admin !== false) return;
+
       const userInfo = await api.getUserInfo([senderID]);
       const name = userInfo[senderID]?.name || "Unknown User";
+
+      try {
+        await callApi((cb) => api.removeUserFromGroup(senderID, threadID, cb));
+      } catch (err) {
+        if (!err.timeout) {
+          console.error(`Chat-Off Error | could not remove ${senderID}: ${err.message}`);
+
+          if ((failNotice.get(threadID) || 0) < Date.now()) {
+            failNotice.set(threadID, Date.now() + NOTICE_DELAY);
+            await api.sendMessage(
+              style(
+                "Chat-Off System",
+                `Could not remove ${name}. Make sure the bot has permission to remove members in this group.`,
+                "⚠️"
+              ),
+              threadID
+            );
+          }
+          return;
+        }
+      }
 
       await api.sendMessage(
         style(
@@ -135,7 +202,6 @@ module.exports = {
         ),
         threadID
       );
-      await api.removeUserFromGroup(senderID, threadID);
     } catch (err) {
       console.error(`Chat-Off Error | ${err.message}`);
     }
