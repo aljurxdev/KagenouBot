@@ -45,58 +45,106 @@ function getReactionStore(): Map<string, FilteruserReaction> {
 function normalizeMessageID(messageID: string): string {
   return String(messageID).trim().replace(/\s+/g, '');
 }
+function extractThreadInfo(value: any, threadID: string): ThreadInfo | null {
+  const looksLikeInfo = (v: any): boolean =>
+    !!v &&
+    typeof v === 'object' &&
+    (Array.isArray(v.userInfo) ||
+      Array.isArray(v.adminIDs) ||
+      Array.isArray(v.participantIDs));
+
+  if (looksLikeInfo(value)) return value as ThreadInfo;
+
+  for (const key of ['threadInfo', 'data', 'info', 'result', threadID]) {
+    if (value && looksLikeInfo(value[key])) return value[key] as ThreadInfo;
+  }
+
+  return null;
+}
+
+function describeValue(value: any): string {
+  if (value === null) return 'null';
+  if (value === undefined) return 'undefined';
+  if (typeof value !== 'object') return `${typeof value}: ${String(value)}`;
+  return `object keys: [${Object.keys(value).slice(0, 15).join(', ')}]`;
+}
+
+function withTimeout<T>(promise: Promise<T>, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error(`${label} timed out.`)),
+      API_TIMEOUT
+    );
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      }
+    );
+  });
+}
+
 async function getThreadInfo(
   api: any,
   threadID: string
 ): Promise<ThreadInfo> {
-  const isInfo = (value: any): value is ThreadInfo =>
-    !!value &&
-    typeof value === 'object' &&
-    (Array.isArray(value.userInfo) || Array.isArray(value.adminIDs));
+  const diagnostics: string[] = [];
 
-  const withTimeout = <T,>(promise: Promise<T>): Promise<T> =>
-    new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(
-        () => reject(new Error('getThreadInfo request timed out.')),
-        API_TIMEOUT
-      );
-      promise.then(
-        (value) => {
-          clearTimeout(timer);
-          resolve(value);
-        },
-        (error) => {
-          clearTimeout(timer);
-          reject(error);
-        }
-      );
-    });
-  let result: any;
   try {
-    result = api.getThreadInfo(threadID);
-  } catch (error) {
-    throw error;
+    const result = api.getThreadInfo(threadID);
+    const value =
+      result && typeof result.then === 'function'
+        ? await withTimeout<any>(result, 'getThreadInfo (promise)')
+        : result;
+    const info = extractThreadInfo(value, threadID);
+    if (info) return info;
+    diagnostics.push(`promise style -> ${describeValue(value)}`);
+  } catch (error: any) {
+    diagnostics.push(`promise style threw: ${error?.message || error}`);
   }
 
-  if (result && typeof result.then === 'function') {
-    const info = await withTimeout<any>(result);
-    if (isInfo(info)) return info;
-    throw new Error('getThreadInfo returned null or invalid group information.');
-  }
-
-  if (isInfo(result)) return result;
-  return withTimeout<ThreadInfo>(
-    new Promise<ThreadInfo>((resolve, reject) => {
-      api.getThreadInfo(threadID, (err: any, info: any) => {
-        if (err) return reject(err);
-        if (isInfo(info)) return resolve(info);
-        reject(
-          new Error('getThreadInfo returned null or invalid group information.')
+  try {
+    const value = await withTimeout<any>(
+      new Promise<any>((resolve, reject) => {
+        const maybePromise = api.getThreadInfo(
+          threadID,
+          (err: any, data: any) => {
+            if (err && !extractThreadInfo(err, threadID)) return reject(err);
+            resolve(err && !data ? err : data);
+          }
         );
-      });
-    })
+        if (maybePromise && typeof maybePromise.then === 'function') {
+          maybePromise.then(
+            (data: any) => {
+              if (extractThreadInfo(data, threadID)) resolve(data);
+            },
+            reject
+          );
+        }
+      }),
+      'getThreadInfo (callback)'
+    );
+    const info = extractThreadInfo(value, threadID);
+    if (info) return info;
+    diagnostics.push(`callback style -> ${describeValue(value)}`);
+  } catch (error: any) {
+    diagnostics.push(`callback style threw: ${error?.message || error}`);
+  }
+
+  console.error(
+    `[filteruser] getThreadInfo failed for thread ${threadID}:\n  ` +
+      diagnostics.join('\n  ')
+  );
+
+  throw new Error(
+    `getThreadInfo returned null or invalid group information.\n${diagnostics.join('\n')}`
   );
 }
+
 function getAdminIDs(threadInfo: ThreadInfo): string[] {
   return (threadInfo.adminIDs || [])
     .map((admin: any) =>
@@ -311,6 +359,7 @@ const filteruserCommand: ShadowBot.Command = {
                 );
                 return;
               }
+
               if (!threadsData || typeof threadsData.get !== 'function') {
                 await api.sendMessage(
                   styleMessage(
@@ -503,7 +552,6 @@ const filteruserCommand: ShadowBot.Command = {
     ) {
       return;
     }
-    // hard coded para mas madali 
     const acceptedReactions = ['👍', '✅'];
     const cancelledReactions = ['👎', '❌'];
     if (
