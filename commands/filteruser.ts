@@ -71,9 +71,6 @@ async function getThreadInfo(
         }
       );
     });
-
-  // Same call as the original GoatBot command: promise style, NO callback.
-  // Passing a callback makes some fca forks resolve the promise with undefined.
   let result: any;
   try {
     result = api.getThreadInfo(threadID);
@@ -88,8 +85,6 @@ async function getThreadInfo(
   }
 
   if (isInfo(result)) return result;
-
-  // Callback-only API fallback.
   return withTimeout<ThreadInfo>(
     new Promise<ThreadInfo>((resolve, reject) => {
       api.getThreadInfo(threadID, (err: any, info: any) => {
@@ -316,9 +311,6 @@ const filteruserCommand: ShadowBot.Command = {
                 );
                 return;
               }
-
-              // Per-member message counts live in the bot DB (threadsData),
-              // exactly like the original GoatBot command. getThreadInfo has none.
               if (!threadsData || typeof threadsData.get !== 'function') {
                 await api.sendMessage(
                   styleMessage(
