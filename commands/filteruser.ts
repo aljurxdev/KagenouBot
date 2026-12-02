@@ -8,6 +8,8 @@ function sleep(time: number): Promise<void> {
 const FOOTER = 'Developed by: **Aljur Pogoy**';
 const API_TIMEOUT = 15000;
 const REMOVE_DELAY = 700;
+const RETRY_COUNT = 3;
+const RETRY_DELAY = 1000;
 
 type FilteruserReaction = {
   messageID: string;
@@ -88,23 +90,27 @@ function withTimeout<T>(promise: Promise<T>, label: string): Promise<T> {
   });
 }
 
-async function getThreadInfo(
+async function getThreadInfoOnce(
   api: any,
-  threadID: string
-): Promise<ThreadInfo> {
-  const diagnostics: string[] = [];
+  threadID: string,
+  diagnostics: string[]
+): Promise<ThreadInfo | null> {
+  const ids: any[] = [threadID];
+  if (String(threadID) !== threadID) ids.push(String(threadID));
 
-  try {
-    const result = api.getThreadInfo(threadID);
-    const value =
-      result && typeof result.then === 'function'
-        ? await withTimeout<any>(result, 'getThreadInfo (promise)')
-        : result;
-    const info = extractThreadInfo(value, threadID);
-    if (info) return info;
-    diagnostics.push(`promise style -> ${describeValue(value)}`);
-  } catch (error: any) {
-    diagnostics.push(`promise style threw: ${error?.message || error}`);
+  for (const id of ids) {
+    try {
+      const result = api.getThreadInfo(id);
+      const value =
+        result && typeof result.then === 'function'
+          ? await withTimeout<any>(result, 'getThreadInfo (promise)')
+          : result;
+      const info = extractThreadInfo(value, threadID);
+      if (info) return info;
+      diagnostics.push(`promise style -> ${describeValue(value)}`);
+    } catch (error: any) {
+      diagnostics.push(`promise style threw: ${error?.message || error}`);
+    }
   }
 
   try {
@@ -135,13 +141,28 @@ async function getThreadInfo(
     diagnostics.push(`callback style threw: ${error?.message || error}`);
   }
 
+  return null;
+}
+
+async function getThreadInfo(
+  api: any,
+  threadID: string
+): Promise<ThreadInfo> {
+  const diagnostics: string[] = [`threadID: ${String(threadID)} (${typeof threadID})`];
+
+  for (let attempt = 1; attempt <= RETRY_COUNT; attempt++) {
+    const info = await getThreadInfoOnce(api, threadID, diagnostics);
+    if (info) return info;
+    if (attempt < RETRY_COUNT) await sleep(RETRY_DELAY);
+  }
+
   console.error(
     `[filteruser] getThreadInfo failed for thread ${threadID}:\n  ` +
       diagnostics.join('\n  ')
   );
 
   throw new Error(
-    `getThreadInfo returned null or invalid group information.\n${diagnostics.join('\n')}`
+    `getThreadInfo returned null or invalid group information.\n${diagnostics.slice(0, 4).join('\n')}`
   );
 }
 
@@ -173,9 +194,41 @@ function styleMessage(
 }
 async function fetchGroupInfo(
   api: any,
-  threadID: string
+  threadID: string,
+  threadsData?: any,
+  requireAccountTypes = false
 ): Promise<ThreadInfo> {
-  const info = await getThreadInfo(api, threadID);
+  let info: ThreadInfo | null = null;
+  let failure: any = null;
+
+  try {
+    info = await getThreadInfo(api, threadID);
+  } catch (error) {
+    failure = error;
+  }
+
+  if (!info && !requireAccountTypes && threadsData && typeof threadsData.get === 'function') {
+    try {
+      const data = await threadsData.get(threadID);
+      if (data && Array.isArray(data.members) && Array.isArray(data.adminIDs)) {
+        info = {
+          adminIDs: data.adminIDs,
+          userInfo: data.members
+            .filter((member: any) => member.inGroup === true)
+            .map((member: any) => ({
+              id: String(member.userID),
+              name: member.name,
+              type: 'User',
+              messageCount: Number(member.count) || 0,
+            })),
+        };
+      }
+    } catch (error) {
+      console.error('[filteruser] threadsData fallback failed:', error);
+    }
+  }
+
+  if (!info) throw failure || new Error('Group information is unavailable.');
 
   if (!Array.isArray(info.userInfo)) {
     throw new Error('Group member information is unavailable.');
@@ -256,10 +309,11 @@ const filteruserCommand: ShadowBot.Command = {
     }
 
     const botID = String(api.getCurrentUserID());
+    const argument = String(args[0] ?? '').trim().toLowerCase();
     let threadInfo: ThreadInfo;
 
     try {
-      threadInfo = await fetchGroupInfo(api, threadID);
+      threadInfo = await fetchGroupInfo(api, threadID, threadsData, argument === 'die');
     } catch (error: any) {
       return api.sendMessage(
         styleMessage(
@@ -285,7 +339,6 @@ const filteruserCommand: ShadowBot.Command = {
       );
     }
 
-    const argument = String(args[0] ?? '').trim().toLowerCase();
     if (/^\d+$/.test(argument)) {
       const minimum = Number(argument);
 
@@ -344,7 +397,7 @@ const filteruserCommand: ShadowBot.Command = {
             senderID,
           }) => {
             try {
-              const currentInfo = await fetchGroupInfo(api, threadID);
+              const currentInfo = await fetchGroupInfo(api, threadID, threadsData);
               const currentAdminIDs = getAdminIDs(currentInfo);
               const currentBotID = String(api.getCurrentUserID());
               if (!currentAdminIDs.includes(currentBotID)) {
