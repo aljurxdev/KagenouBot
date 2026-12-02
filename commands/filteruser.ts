@@ -56,38 +56,46 @@ function getThreadInfo(
       done(new Error('getThreadInfo request timed out.'));
     }, API_TIMEOUT);
 
-    const done = (err: any, info?: ThreadInfo) => {
+    const isInfo = (value: any): value is ThreadInfo =>
+      !!value &&
+      typeof value === 'object' &&
+      (Array.isArray(value.userInfo) || Array.isArray(value.adminIDs));
+
+    const finish = (err: any, info?: ThreadInfo) => {
       if (settled) return;
 
       settled = true;
       clearTimeout(timer);
 
-      if (err) {
-        return reject(err);
-      }
+      if (err) return reject(err);
+      resolve(info as ThreadInfo);
+    };
 
-      if (!info || typeof info !== 'object') {
-        return reject(
-          new Error('getThreadInfo returned null or invalid group information.')
-        );
-      }
-
-      resolve(info);
+    // Callback style: supports (err, info) and the single-arg (info) variant.
+    const done = (errOrInfo?: any, info?: any) => {
+      if (isInfo(info)) return finish(null, info);
+      if (isInfo(errOrInfo)) return finish(null, errOrInfo);
+      if (errOrInfo) return finish(errOrInfo);
+      // Empty callback: don't settle, wait for a real answer or the timeout.
     };
 
     try {
       const result = api.getThreadInfo(threadID, done);
 
       if (result && typeof result.then === 'function') {
+        // Some APIs resolve the promise with undefined while the real data
+        // comes through the callback. Never let that empty value win.
         result.then(
-          (info: ThreadInfo) => done(null, info),
-          (err: any) => done(err)
+          (info: any) => {
+            if (isInfo(info)) finish(null, info);
+          },
+          (err: any) => finish(err || new Error('getThreadInfo failed.'))
         );
-      } else if (result && typeof result === 'object') {
-        done(null, result);
+      } else if (isInfo(result)) {
+        finish(null, result);
       }
     } catch (error) {
-      done(error);
+      finish(error);
     }
   });
 }
@@ -307,6 +315,25 @@ const filteruserCommand: ShadowBot.Command = {
               }
 
               const members = currentInfo.userInfo || [];
+
+              // getThreadInfo only gives a thread-wide messageCount, NOT one per
+              // member. Without per-user counts every member would look like 0
+              // messages and get kicked, so abort instead.
+              const hasPerUserCounts = members.some(
+                (user) => typeof user.messageCount === 'number'
+              );
+              if (!hasPerUserCounts) {
+                await api.sendMessage(
+                  styleMessage(
+                    'Filteruser Error',
+                    '⚠️',
+                    'Per-member message counts are not available from getThreadInfo. Operation cancelled so nobody gets removed by mistake.'
+                  ),
+                  threadID,
+                  messageID
+                );
+                return;
+              }
 
               const membersCountLess = members
                 .filter((user) => {
