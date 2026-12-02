@@ -1,512 +1,632 @@
+const path = require("path");
+const fs = require("fs");
+const axios = require("axios");
 
-import AuroraBetaStyler from '@aurora/styler';
+const AuroraBetaStyler = require(path.join(__dirname, "..", "core", "plugins", "aurora-beta-styler"));
 
-function sleep(time: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, time));
-}
+const footer = "Developed by: **Aljur Pogoy**";
+const TIMEOUT = 30000;
+const POLL_INTERVAL = 15000;
+const RESTORE_COOLDOWN = 90 * 1000;
+const RETRY_DELAY = 5 * 60 * 1000;
+const MAX_PHOTO_BASE64 = 8 * 1024 * 1024;
+const IMAGE_KEYS = ["imageSrc", "imageURL", "imageUrl", "threadImage", "image", "picture", "pictureUrl"];
+const QUIET_TYPES = ["message", "message_reply", "typ", "presence", "read_receipt", "read", "message_reaction"];
 
-const FOOTER = 'Developed by: **Aljur Pogoy**';
-const API_TIMEOUT = 15000;
-const REMOVE_DELAY = 700;
+const cache = new Map();
+const checked = new Set();
+const debugThreads = new Set();
+const busy = new Set();
+const restoreCooldown = new Map();
+const retryAfter = new Map();
+const latest = { api: null, database: null };
+let poller = null;
+let polling = false;
 
-type FilteruserReaction = {
-  messageID: string;
-  threadID: string;
-  authorID: string;
-  callback: (data: {
-    api: any;
-    event: any;
-    threadID: string;
-    messageID: string;
-    senderID: string;
-  }) => Promise<void>;
+const log = (message) => console.log(`[group-settings] ${message}`);
+
+const style = (headerText, headerSymbol, bodyText) =>
+  AuroraBetaStyler.styleOutput({
+    headerText,
+    headerSymbol,
+    headerStyle: "bold",
+    bodyText,
+    bodyStyle: "bold",
+    footerText: footer,
+  });
+
+const isPhotoChange = (event) => {
+  const type = String(event.logMessageType || "");
+  const body = String(event.logMessageBody || "");
+  return /image|photo|picture/i.test(type) || /changed the group (photo|image|picture)/i.test(body);
 };
 
-type ThreadInfo = {
-  adminIDs?: Array<string | { id: string }>;
-  userInfo?: Array<{
-    id: string;
-    name?: string;
-    type?: string;
-    messageCount?: number;
-  }>;
-};
-function getReactionStore(): Map<string, FilteruserReaction> {
-  const root = globalThis as typeof globalThis & {
-    reactionData?: Map<string, FilteruserReaction>;
-  };
-
-  if (!(root.reactionData instanceof Map)) {
-    root.reactionData = new Map<string, FilteruserReaction>();
-  }
-
-  return root.reactionData;
-}
-function normalizeMessageID(messageID: string): string {
-  return String(messageID).trim().replace(/\s+/g, '');
-}
-function getThreadInfo(
-  api: any,
-  threadID: string
-): Promise<ThreadInfo> {
-  return new Promise((resolve, reject) => {
-    let settled = false;
-
-    const timer = setTimeout(() => {
-      done(new Error('getThreadInfo request timed out.'));
-    }, API_TIMEOUT);
-
-    const done = (err: any, info?: ThreadInfo) => {
-      if (settled) return;
-
-      settled = true;
+const callApi = (fn) =>
+  new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("Request timed out.")), TIMEOUT);
+    const done = (err, value) => {
       clearTimeout(timer);
-
-      if (err) {
-        return reject(err);
-      }
-
-      if (!info || typeof info !== 'object') {
-        return reject(
-          new Error('getThreadInfo returned null or invalid group information.')
-        );
-      }
-
-      resolve(info);
+      if (err) reject(err);
+      else resolve(value);
     };
 
     try {
-      const result = api.getThreadInfo(threadID, done);
-
-      if (result && typeof result.then === 'function') {
+      const result = fn(done);
+      if (result && typeof result.then === "function") {
         result.then(
-          (info: ThreadInfo) => done(null, info),
-          (err: any) => done(err)
+          (value) => done(null, value),
+          (err) => done(err || new Error("Request failed."))
         );
-      } else if (result && typeof result === 'object') {
-        done(null, result);
       }
-    } catch (error) {
-      done(error);
+    } catch (err) {
+      done(err);
     }
   });
-}
-function getAdminIDs(threadInfo: ThreadInfo): string[] {
-  return (threadInfo.adminIDs || [])
-    .map((admin: any) =>
-      String(
-        typeof admin === 'object' && admin !== null
-          ? admin.id
-          : admin
-      )
-    )
-    .filter((id) => id && id !== 'undefined');
-}
 
-function styleMessage(
-  headerText: string,
-  headerSymbol: string,
-  bodyText: string
-): string {
-  return AuroraBetaStyler.styleOutput({
-    headerText,
-    headerSymbol,
-    headerStyle: 'bold',
-    bodyText,
-    bodyStyle: 'sansSerif',
-    footerText: FOOTER,
+const fetchName = (api, threadID) =>
+  new Promise((resolve) => {
+    try {
+      api.getThreadInfo(threadID, (err, info) => {
+        if (err || !info) return resolve("");
+        resolve(info.threadName ?? info.name ?? "");
+      });
+    } catch {
+      resolve("");
+    }
   });
-}
-async function fetchGroupInfo(
-  api: any,
-  threadID: string
-): Promise<ThreadInfo> {
-  const info = await getThreadInfo(api, threadID);
 
-  if (!Array.isArray(info.userInfo)) {
-    throw new Error('Group member information is unavailable.');
+const adminIDsOf = (info) =>
+  ((info && info.adminIDs) || []).map((a) => String(a && typeof a === "object" ? a.id : a));
+
+const getGroupAdminIDs = async (api, threadID) => {
+  try {
+    const info = await callApi((cb) => api.getThreadInfo(threadID, cb));
+    return adminIDsOf(info);
+  } catch (err) {
+    log(`Could not read adminIDs for ${threadID}: ${err?.message || err}`);
+    return null;
+  }
+};
+
+const isAuthorized = async (api, threadID, author) => {
+  if (String(author) === String(api.getCurrentUserID())) return true;
+
+  const adminIDs = await getGroupAdminIDs(api, threadID);
+  if (!adminIDs) return true;
+
+  return adminIDs.includes(String(author));
+};
+
+const reportFailure = (api, threadID, header, what, err) => {
+  console.error(`[group-settings] Could not restore ${what}: ${err?.message || err}`);
+  api.sendMessage(
+    style(header, "⚠️", `Unauthorized ${what} change detected, but it could not be restored.\n${String(err?.message || err).slice(0, 150)}`),
+    threadID
+  );
+};
+
+const pickUrl = (value) => {
+  if (typeof value === "string" && /^https?:\/\//i.test(value)) return value;
+  if (value && typeof value === "object") {
+    return pickUrl(value.uri) || pickUrl(value.url) || pickUrl(value.src);
+  }
+  return "";
+};
+
+const findImageUrl = (info) => {
+  if (!info || typeof info !== "object") return "";
+
+  for (const key of IMAGE_KEYS) {
+    const url = pickUrl(info[key]);
+    if (url) return url;
   }
 
-  return info;
-}
-async function removeMembers(
-  api: any,
-  threadID: string,
-  members: Array<{ userID: string; name: string }>,
-  minimum?: number
-): Promise<string> {
-  const errors: string[] = [];
-  let successCount = 0;
+  for (const key of Object.keys(info)) {
+    if (/image|img|pic|photo/i.test(key)) {
+      const url = pickUrl(info[key]);
+      if (url) return url;
+    }
+  }
 
-  for (const member of members) {
+  return "";
+};
+
+const keyOf = (url) => {
+  if (!url) return "";
+  try {
+    return new URL(url).pathname.split("/").pop() || "";
+  } catch {
+    return String(url).split("?")[0].split("/").pop() || "";
+  }
+};
+
+const urlFromEvent = async (api, data) => {
+  if (!data || typeof data !== "object") return "";
+
+  const direct = pickUrl(data.url) || pickUrl(data.image) || pickUrl(data.uri);
+  if (direct) return direct;
+
+  const attachmentID = data.attachmentID || data.attachment_id || data.fbid;
+  if (attachmentID && typeof api.resolvePhotoUrl === "function") {
     try {
-      await api.removeUserFromGroup(member.userID, threadID);
-      successCount++;
-    } catch (error) {
-      errors.push(member.name || `User ${member.userID}`);
-      console.error(
-        `[filteruser] Failed to remove ${member.userID}:`,
-        error
-      );
+      const resolved = await callApi((cb) => api.resolvePhotoUrl(attachmentID, cb));
+      return pickUrl(resolved);
+    } catch (err) {
+      log(`resolvePhotoUrl failed: ${err?.message || err}`);
     }
-
-    await sleep(REMOVE_DELAY);
   }
 
-  let msg = '';
+  return "";
+};
 
-  if (successCount > 0) {
-    msg += minimum !== undefined
-      ? `✅ Successfully removed ${successCount} members with less than ${minimum} messages.\n`
-      : `✅ Successfully removed ${successCount} unavailable accounts.\n`;
+const downloadImage = async (url) => {
+  const res = await axios.get(url, {
+    responseType: "arraybuffer",
+    timeout: TIMEOUT,
+    headers: { "User-Agent": "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 Chrome/120 Safari/537.36" },
+  });
+  return Buffer.from(res.data).toString("base64");
+};
+
+const extFromBuffer = (buffer) => {
+  if (buffer.length > 4 && buffer[0] === 0x89 && buffer[1] === 0x50) return ".png";
+  if (buffer.length > 3 && buffer[0] === 0x47 && buffer[1] === 0x49) return ".gif";
+  if (buffer.length > 12 && buffer.slice(8, 12).toString() === "WEBP") return ".webp";
+  return ".jpg";
+};
+
+const ensure = async (api, col, threadID) => {
+  if (cache.has(threadID)) return cache.get(threadID);
+
+  let doc = await col.findOne({ threadID });
+  if (!doc) {
+    const name = await fetchName(api, threadID);
+    doc = { threadID, name, locked: false, updatedAt: new Date() };
+    await col.insertOne(doc);
   }
 
-  if (errors.length > 0) {
-    msg += `\n❌ Could not remove ${errors.length} members:\n`;
-    msg += errors.join('\n');
+  const record = { name: doc.name, locked: doc.locked };
+  cache.set(threadID, record);
+  return record;
+};
+
+const save = async (col, threadID, fields) => {
+  const existing = (await col.findOne({ threadID })) || {};
+  const { _id, photo, ...rest } = existing;
+  const next = { name: "", locked: false, ...rest, ...fields };
+  await col.deleteOne({ threadID });
+  await col.insertOne({ ...next, threadID, updatedAt: new Date() });
+  cache.set(threadID, { name: next.name, locked: next.locked });
+};
+
+const writePhoto = async (photoCol, threadID, photo, key) => {
+  try {
+    await photoCol.updateOne(
+      { threadID },
+      { $set: { threadID, photo, key, updatedAt: new Date() } },
+      { upsert: true }
+    );
+    const check = await photoCol.findOne({ threadID });
+    if (check && check.photo) return true;
+    log("updateOne did not persist the photo, retrying with insertOne");
+  } catch (err) {
+    log(`updateOne failed: ${err?.message || err}`);
   }
 
-  if (!msg) {
-    msg = minimum !== undefined
-      ? `✅ There are no members with less than ${minimum} messages.`
-      : '✅ There are no unavailable accounts.';
+  try {
+    await photoCol.deleteOne({ threadID });
+    await photoCol.insertOne({ threadID, photo, key, updatedAt: new Date() });
+    const check = await photoCol.findOne({ threadID });
+    if (check && check.photo) return true;
+    log(`Read back after insertOne: ${check ? Object.keys(check).join(", ") : "no document"}`);
+  } catch (err) {
+    log(`insertOne failed: ${err?.message || err}`);
   }
 
-  return msg.trim();
-}
+  return false;
+};
 
-const filteruserCommand: ShadowBot.Command = {
-  config: {
-    name: 'filteruser',
-    description: 'Filter group members by number of messages or locked account',
-    usage: '/filteruser [<number of messages> | die]',
-    aliases: [],
-    category: 'box chat',
-    role: 1,
-    author: 'NTKhang | Aljur Pogoy',
-    nonPrefix: false,
-  },
+const setPhotoKey = async (photoCol, threadID, key) => {
+  try {
+    await photoCol.updateOne({ threadID }, { $set: { key, updatedAt: new Date() } });
+  } catch (err) {
+    log(`Could not update the photo key: ${err?.message || err}`);
+  }
+};
 
-  run: async ({ api, event, args }) => {
-    const { threadID, messageID, senderID } = event;
-    if (!threadID || !messageID || !senderID) {
-      return api.sendMessage(
-        styleMessage(
-          'Filteruser Error',
-          '❌',
-          'Missing threadID, messageID, or senderID in event.'
-        ),
-        threadID,
-        messageID
-      );
+const savePhoto = async (api, database, threadID, eventData) => {
+  const photoCol = database.db("threadPhotos");
+
+  let infoUrl = "";
+  try {
+    const info = await callApi((cb) => api.getThreadInfo(threadID, cb));
+    infoUrl = findImageUrl(info);
+    if (!infoUrl) {
+      log(`getThreadInfo has no image URL for ${threadID}. Keys: ${Object.keys(info || {}).join(", ")}`);
     }
+  } catch (err) {
+    log(`getThreadInfo failed: ${err?.message || err}`);
+  }
 
-    const botID = String(api.getCurrentUserID());
-    let threadInfo: ThreadInfo;
+  const eventUrl = eventData ? await urlFromEvent(api, eventData) : "";
+  const urls = [eventUrl, infoUrl].filter((url, index, all) => url && all.indexOf(url) === index);
 
+  if (urls.length === 0) {
+    return { ok: false, reason: "No photo URL found. The group may not have a photo." };
+  }
+
+  let lastError = "";
+
+  for (const url of urls) {
     try {
-      threadInfo = await fetchGroupInfo(api, threadID);
-    } catch (error: any) {
-      return api.sendMessage(
-        styleMessage(
-          'Filteruser Error',
-          '❌',
-          `Failed to retrieve group information:\n${error.message || error}`
-        ),
-        threadID,
-        messageID
-      );
-    }
+      const photo = await downloadImage(url);
 
-    const adminIDs = getAdminIDs(threadInfo);
-    if (!adminIDs.includes(botID)) {
-      return api.sendMessage(
-        styleMessage(
-          'Filteruser Error',
-          '⚠️',
-          'Please add the bot as a group admin to use this command.'
-        ),
-        threadID,
-        messageID
-      );
-    }
-
-    const argument = String(args[0] ?? '').trim().toLowerCase();
-    if (/^\d+$/.test(argument)) {
-      const minimum = Number(argument);
-
-      if (!Number.isSafeInteger(minimum) || minimum < 0) {
-        return api.sendMessage(
-          styleMessage(
-            'Filteruser Error',
-            '❌',
-            'Please provide a valid non-negative integer.'
-          ),
-          threadID,
-          messageID
-        );
+      if (photo.length > MAX_PHOTO_BASE64) {
+        return { ok: false, reason: "The photo is too large to store." };
       }
 
-      const promptMessage = styleMessage(
-        'Filteruser Confirm',
-        '⚠️',
-        `Are you sure you want to remove group members with less than ${minimum} messages?\n\nReact with 👍 or ✅ to confirm.\nReact with 👎 or ❌ to cancel.`
-      );
-
-      try {
-        const messageInfo = await new Promise<any>(
-          (resolve, reject) => {
-            api.sendMessage(
-              promptMessage,
-              threadID,
-              (err: any, info: any) => {
-                if (err) return reject(err);
-                if (!info?.messageID) {
-                  return reject(
-                    new Error('Could not retrieve confirmation message ID.')
-                  );
-                }
-                resolve(info);
-              },
-              messageID
-            );
-          }
-        );
-
-        const normalizedMessageID = normalizeMessageID(
-          messageInfo.messageID
-        );
-
-        getReactionStore().set(normalizedMessageID, {
-          messageID: normalizedMessageID,
-          threadID,
-          authorID: String(senderID),
-
-          callback: async ({
-            api,
-            event,
-            threadID,
-            messageID,
-            senderID,
-          }) => {
-            try {
-              const currentInfo = await fetchGroupInfo(api, threadID);
-              const currentAdminIDs = getAdminIDs(currentInfo);
-              const currentBotID = String(api.getCurrentUserID());
-              if (!currentAdminIDs.includes(currentBotID)) {
-                await api.sendMessage(
-                  styleMessage(
-                    'Filteruser Error',
-                    '⚠️',
-                    'The bot is no longer a group admin. Operation cancelled.'
-                  ),
-                  threadID,
-                  messageID
-                );
-                return;
-              }
-
-              const members = currentInfo.userInfo || [];
-
-              const membersCountLess = members
-                .filter((user) => {
-                  const userID = String(user.id);
-                  const count = Number(user.messageCount) || 0;
-
-                  return (
-                    user.type === 'User' &&
-                    userID !== currentBotID &&
-                    !currentAdminIDs.includes(userID) &&
-                    count < minimum
-                  );
-                })
-                .map((user) => ({
-                  userID: String(user.id),
-                  name: user.name || `User ${user.id}`,
-                }));
-
-              if (membersCountLess.length === 0) {
-                await api.sendMessage(
-                  styleMessage(
-                    'Filteruser Result',
-                    '✅',
-                    `There are no members with less than ${minimum} messages.`
-                  ),
-                  threadID,
-                  messageID
-                );
-                return;
-              }
-
-              const result = await removeMembers(
-                api,
-                threadID,
-                membersCountLess,
-                minimum
-              );
-
-              await api.sendMessage(
-                styleMessage(
-                  'Filteruser Result',
-                  '✅',
-                  result
-                ),
-                threadID,
-                messageID
-              );
-            } catch (error: any) {
-              console.error('[filteruser] Confirmation error:', error);
-
-              await api.sendMessage(
-                styleMessage(
-                  'Filteruser Error',
-                  '❌',
-                  `Operation failed:\n${error.message || error}`
-                ),
-                threadID,
-                messageID
-              );
-            }
-          },
-        });
-
-      } catch (error: any) {
-        console.error('[filteruser] Confirmation setup error:', error);
-
-        return api.sendMessage(
-          styleMessage(
-            'Filteruser Error',
-            '❌',
-            `Could not create confirmation message:\n${error.message || error}`
-          ),
-          threadID,
-          messageID
-        );
+      const stored = await writePhoto(photoCol, threadID, photo, keyOf(infoUrl) || keyOf(url));
+      if (!stored) {
+        return { ok: false, reason: "The photo downloaded but MongoDB did not keep it. Check the bot logs." };
       }
 
+      const kb = Math.round((photo.length * 0.75) / 1024);
+      log(`Saved group photo for ${threadID} (${kb} KB)`);
+      return { ok: true, kb };
+    } catch (err) {
+      lastError = err?.response?.status ? `HTTP ${err.response.status}` : err?.message || String(err);
+      log(`Photo download failed: ${lastError}`);
+    }
+  }
+
+  return { ok: false, reason: `Download failed (${lastError}).` };
+};
+
+const restorePhoto = async (api, database, threadID) => {
+  const doc = await database.db("threadPhotos").findOne({ threadID });
+  if (!doc || !doc.photo) return false;
+
+  const buffer = Buffer.from(doc.photo, "base64");
+  const filePath = path.join(process.cwd(), `groupphoto_${threadID}_${Date.now()}${extFromBuffer(buffer)}`);
+
+  try {
+    fs.writeFileSync(filePath, buffer);
+    await callApi((cb) => api.changeGroupImage(fs.createReadStream(filePath), threadID, cb));
+    restoreCooldown.set(threadID, Date.now() + RESTORE_COOLDOWN);
+    return true;
+  } finally {
+    try {
+      fs.unlinkSync(filePath);
+    } catch {}
+  }
+};
+
+const checkPhoto = async (api, database, threadID) => {
+  if (busy.has(threadID) || (retryAfter.get(threadID) || 0) > Date.now()) return;
+
+  const photoCol = database.db("threadPhotos");
+  const saved = await photoCol.findOne({ threadID });
+  if (!saved || !saved.photo) return;
+
+  busy.add(threadID);
+
+  try {
+    const info = await callApi((cb) => api.getThreadInfo(threadID, cb));
+    const key = keyOf(findImageUrl(info));
+    if (!key) return;
+
+    if (!saved.key) {
+      await setPhotoKey(photoCol, threadID, key);
       return;
     }
-    if (argument === 'die') {
-      try {
-        const membersBlocked = (threadInfo.userInfo || [])
-          .filter((user) => {
-            const userID = String(user.id);
 
-            return (
-              user.type !== 'User' &&
-              userID !== botID &&
-              !adminIDs.includes(userID)
+    if (key === saved.key) return;
+
+    const botID = String(api.getCurrentUserID());
+    const snippet = String(info.snippet || "");
+    const actor =
+      /changed the group (photo|image|picture)/i.test(snippet) && info.snippetSender
+        ? String(info.snippetSender)
+        : "";
+
+    log(`imageSrc changed in ${threadID} (actor: ${actor || "unknown"})`);
+
+    const cooling = (restoreCooldown.get(threadID) || 0) > Date.now();
+
+    if (actor === botID || (cooling && !actor)) {
+      await setPhotoKey(photoCol, threadID, key);
+      return;
+    }
+
+    if (actor && adminIDsOf(info).includes(actor)) {
+      const result = await savePhoto(api, database, threadID, null);
+      if (!result.ok) log(`Could not update the saved photo: ${result.reason}`);
+      return;
+    }
+
+    try {
+      const restored = await restorePhoto(api, database, threadID);
+      if (restored) {
+        api.sendMessage(
+          style("Photo Lock", "🔒", "Unauthorized group photo change detected. The photo has been restored."),
+          threadID
+        );
+      }
+    } catch (err) {
+      retryAfter.set(threadID, Date.now() + RETRY_DELAY);
+      reportFailure(api, threadID, "Photo Lock", "group photo", err);
+    }
+  } catch (err) {
+    log(`Photo check failed for ${threadID}: ${err?.message || err}`);
+  } finally {
+    busy.delete(threadID);
+  }
+};
+
+const pollThreads = async () => {
+  if (polling || !latest.api || !latest.database) return;
+  polling = true;
+
+  try {
+    const docs = await latest.database.db("threadNames").find({}).toArray();
+
+    for (const doc of docs) {
+      if (!doc.locked) continue;
+      await checkPhoto(latest.api, latest.database, String(doc.threadID));
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+  } catch (err) {
+    log(`Poll error: ${err?.message || err}`);
+  } finally {
+    polling = false;
+  }
+};
+
+const startPoller = (api, database) => {
+  latest.api = api;
+  latest.database = database;
+
+  if (!poller) {
+    poller = setInterval(pollThreads, POLL_INTERVAL);
+    if (poller.unref) poller.unref();
+  }
+};
+
+module.exports = {
+  config: {
+    name: "group-settings",
+    description: "Lock the thread name and group photo. Only group admins can change them.",
+    usage: "/group-settings <on/off/status/debug>",
+    role: 4,
+    cooldown: 5,
+    aliases: ["group-settings", "groupsettings", "anti-thread", "antithread", "namelock", "antiphoto"],
+  },
+
+  handleEvent: true,
+
+  async handleEvent({ api, event, db }) {
+    const { threadID, logMessageType, logMessageData, author } = event;
+    const database = db || global.db;
+    if (!threadID || !database) return;
+
+    startPoller(api, database);
+
+    try {
+      const col = database.db("threadNames");
+      const record = await ensure(api, col, threadID);
+
+      if (debugThreads.has(threadID) && !QUIET_TYPES.includes(String(event.type))) {
+        const dataKeys =
+          logMessageData && typeof logMessageData === "object" ? Object.keys(logMessageData).join(", ") : "none";
+        api.sendMessage(
+          style(
+            "Group Debug",
+            "🛠️",
+            `type: ${event.type}\nlogMessageType: ${logMessageType || "none"}\nauthor: ${author || "none"}\nbody: ${String(
+              event.logMessageBody || "none"
+            ).slice(0, 120)}\ndata keys: ${dataKeys}`
+          ),
+          threadID
+        );
+      }
+
+      if (isPhotoChange(event)) {
+        if (!record.locked) return;
+
+        const authorized = await isAuthorized(api, threadID, author);
+        log(`Photo change event in ${threadID} by ${author} (authorized: ${authorized})`);
+
+        if (authorized) {
+          const result = await savePhoto(api, database, threadID, logMessageData);
+          if (!result.ok) log(`Could not update the saved photo: ${result.reason}`);
+          return;
+        }
+
+        if (busy.has(threadID)) return;
+        busy.add(threadID);
+
+        try {
+          const restored = await restorePhoto(api, database, threadID);
+
+          if (restored) {
+            api.sendMessage(
+              style("Photo Lock", "🔒", "Unauthorized group photo change detected. The photo has been restored."),
+              threadID
             );
-          })
-          .map((user) => ({
-            userID: String(user.id),
-            name: user.name || `User ${user.id}`,
-          }));
+          } else {
+            api.sendMessage(
+              style(
+                "Photo Lock",
+                "⚠️",
+                "Unauthorized group photo change detected, but there is no saved photo to restore. Run /group-settings on again to save one."
+              ),
+              threadID
+            );
+          }
+        } catch (err) {
+          reportFailure(api, threadID, "Photo Lock", "group photo", err);
+        } finally {
+          busy.delete(threadID);
+        }
+        return;
+      }
 
-        if (membersBlocked.length === 0) {
+      if (logMessageType !== "log:thread-name") {
+        if (record.locked && !checked.has(threadID)) {
+          checked.add(threadID);
+          const currentName = await fetchName(api, threadID);
+          if (currentName && currentName !== record.name) {
+            api.setTitle(record.name, threadID, (err) => {
+              if (err) return;
+              api.sendMessage(
+                style("Name Lock", "🔒", "The thread name was changed while the bot was offline. The locked name has been restored."),
+                threadID
+              );
+            });
+          }
+        }
+        return;
+      }
+
+      checked.add(threadID);
+
+      const newName = logMessageData?.name ?? "";
+
+      if (record.locked) {
+        const authorized = await isAuthorized(api, threadID, author);
+        log(`Name change in ${threadID} by ${author} (authorized: ${authorized})`);
+
+        if (!authorized) {
+          api.setTitle(record.name, threadID, (err) => {
+            if (err) return reportFailure(api, threadID, "Name Lock", "thread name", err);
+            api.sendMessage(
+              style("Name Lock", "🔒", "Unauthorized thread name change detected. The name has been restored."),
+              threadID
+            );
+          });
+          return;
+        }
+      }
+
+      await save(col, threadID, { name: newName });
+    } catch (error) {
+      console.error("[group-settings] error:", error?.message || error);
+    }
+  },
+
+  run: async ({ api, event, args, db, admins }) => {
+    const { threadID, messageID, senderID } = event;
+    const action = args[0]?.toLowerCase();
+
+    if (!admins.includes(senderID.toString())) {
+      return api.sendMessage(
+        style("Access Denied", "❌", "Only developers can manage the group settings."),
+        threadID,
+        messageID
+      );
+    }
+
+    if (!db) {
+      return api.sendMessage(
+        style("Error", "❌", "Database not initialized. Ensure MongoDB is connected and try again."),
+        threadID,
+        messageID
+      );
+    }
+
+    startPoller(api, db);
+
+    const col = db.db("threadNames");
+
+    try {
+      if (action === "on") {
+        const record = await ensure(api, col, threadID);
+        const currentName = (await fetchName(api, threadID)) || record.name;
+
+        const photo = await savePhoto(api, db, threadID, null);
+        await save(col, threadID, { name: currentName, locked: true });
+
+        return api.sendMessage(
+          style(
+            "Group Settings",
+            "🔒",
+            `Group lock is now ON.\nThread name: ${currentName || "None"}\nGroup photo: ${
+              photo.ok ? `Saved to MongoDB (${photo.kb} KB)` : `Not saved. ${photo.reason}`
+            }\nOnly group admins can change the name or photo. Changes by other members are restored.`
+          ),
+          threadID,
+          messageID
+        );
+      }
+
+      if (action === "off") {
+        await ensure(api, col, threadID);
+        await save(col, threadID, { locked: false });
+        await db.db("threadPhotos").deleteOne({ threadID });
+        return api.sendMessage(
+          style("Group Settings", "🔓", "Group lock is now OFF. Name changes are still saved automatically."),
+          threadID,
+          messageID
+        );
+      }
+
+      if (action === "status") {
+        const record = await ensure(api, col, threadID);
+        const doc = await db.db("threadPhotos").findOne({ threadID });
+        const kb = doc && doc.photo ? Math.round((doc.photo.length * 0.75) / 1024) : 0;
+        return api.sendMessage(
+          style(
+            "Group Settings",
+            "📌",
+            `Lock: ${record.locked ? "ON" : "OFF"}\nSaved name: ${record.name || "None"}\nSaved photo: ${
+              kb ? `Yes (${kb} KB)` : "None"
+            }`
+          ),
+          threadID,
+          messageID
+        );
+      }
+
+      if (action === "debug") {
+        const mode = args[1]?.toLowerCase();
+
+        if (mode === "on") {
+          debugThreads.add(threadID);
           return api.sendMessage(
-            styleMessage(
-              'Filteruser Result',
-              '✅',
-              'There are no unavailable accounts.'
-            ),
+            style("Group Debug", "🛠️", "Debug is ON for this group. The bot will show every group event it receives, such as name or photo changes."),
             threadID,
             messageID
           );
         }
 
-        const result = await removeMembers(
-          api,
-          threadID,
-          membersBlocked
-        );
+        if (mode === "off") {
+          debugThreads.delete(threadID);
+          return api.sendMessage(style("Group Debug", "🛠️", "Debug is now OFF."), threadID, messageID);
+        }
 
         return api.sendMessage(
-          styleMessage(
-            'Filteruser Result',
-            '✅',
-            result
-          ),
-          threadID,
-          messageID
-        );
-      } catch (error: any) {
-        console.error('[filteruser] Die filter error:', error);
-
-        return api.sendMessage(
-          styleMessage(
-            'Filteruser Error',
-            '❌',
-            `Failed to filter unavailable accounts:\n${error.message || error}`
-          ),
+          style("Group Debug", "📌", "Usage:\n• /group-settings debug on\n• /group-settings debug off"),
           threadID,
           messageID
         );
       }
-    }
-    return api.sendMessage(
-      styleMessage(
-        'Filteruser Error',
-        '❌',
-        `Invalid usage.\n\nUsage: ${filteruserCommand.config.usage}`
-      ),
-      threadID,
-      messageID
-    );
-  },
-  onReaction: async ({ api, event, reaction }) => {
-    const { threadID, messageID, senderID } = event;
 
-    if (!threadID || !messageID || !senderID) return;
-
-    const normalizedMessageID = normalizeMessageID(messageID);
-    const reactionStore = getReactionStore();
-    const reactionData = reactionStore.get(normalizedMessageID);
-
-    if (!reactionData) return;
-    if (
-      String(reactionData.authorID) !== String(senderID) ||
-      String(reactionData.threadID) !== String(threadID)
-    ) {
-      return;
-    }
-    // hard coded para mas madali 
-    const acceptedReactions = ['👍', '✅'];
-    const cancelledReactions = ['👎', '❌'];
-    if (
-      !acceptedReactions.includes(reaction) &&
-      !cancelledReactions.includes(reaction)
-    ) {
-      return;
-    }
-    reactionStore.delete(normalizedMessageID);
-
-    if (cancelledReactions.includes(reaction)) {
       return api.sendMessage(
-        styleMessage(
-          'Filteruser Cancelled',
-          '❌',
-          'The operation has been cancelled.'
+        style(
+          "Group Settings",
+          "📌",
+          "Usage:\n• /group-settings on\n• /group-settings off\n• /group-settings status\n• /group-settings debug on|off"
         ),
-        threadID
+        threadID,
+        messageID
+      );
+    } catch (error) {
+      return api.sendMessage(
+        style("Error", "❌", `Failed to update group settings: ${error.message}`),
+        threadID,
+        messageID
       );
     }
-
-    console.log(
-      '[filteruser] Confirmation received:',
-      normalizedMessageID,
-      'by',
-      senderID
-    );
-
-    await reactionData.callback({
-      api,
-      event,
-      threadID,
-      messageID,
-      senderID,
-    });
   },
 };
 
-export default filteruserCommand;
