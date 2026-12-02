@@ -45,59 +45,62 @@ function getReactionStore(): Map<string, FilteruserReaction> {
 function normalizeMessageID(messageID: string): string {
   return String(messageID).trim().replace(/\s+/g, '');
 }
-function getThreadInfo(
+async function getThreadInfo(
   api: any,
   threadID: string
 ): Promise<ThreadInfo> {
-  return new Promise((resolve, reject) => {
-    let settled = false;
+  const isInfo = (value: any): value is ThreadInfo =>
+    !!value &&
+    typeof value === 'object' &&
+    (Array.isArray(value.userInfo) || Array.isArray(value.adminIDs));
 
-    const timer = setTimeout(() => {
-      done(new Error('getThreadInfo request timed out.'));
-    }, API_TIMEOUT);
+  const withTimeout = <T,>(promise: Promise<T>): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error('getThreadInfo request timed out.')),
+        API_TIMEOUT
+      );
+      promise.then(
+        (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        (error) => {
+          clearTimeout(timer);
+          reject(error);
+        }
+      );
+    });
 
-    const isInfo = (value: any): value is ThreadInfo =>
-      !!value &&
-      typeof value === 'object' &&
-      (Array.isArray(value.userInfo) || Array.isArray(value.adminIDs));
+  // Same call as the original GoatBot command: promise style, NO callback.
+  // Passing a callback makes some fca forks resolve the promise with undefined.
+  let result: any;
+  try {
+    result = api.getThreadInfo(threadID);
+  } catch (error) {
+    throw error;
+  }
 
-    const finish = (err: any, info?: ThreadInfo) => {
-      if (settled) return;
+  if (result && typeof result.then === 'function') {
+    const info = await withTimeout<any>(result);
+    if (isInfo(info)) return info;
+    throw new Error('getThreadInfo returned null or invalid group information.');
+  }
 
-      settled = true;
-      clearTimeout(timer);
+  if (isInfo(result)) return result;
 
-      if (err) return reject(err);
-      resolve(info as ThreadInfo);
-    };
-
-    // Callback style: supports (err, info) and the single-arg (info) variant.
-    const done = (errOrInfo?: any, info?: any) => {
-      if (isInfo(info)) return finish(null, info);
-      if (isInfo(errOrInfo)) return finish(null, errOrInfo);
-      if (errOrInfo) return finish(errOrInfo);
-      // Empty callback: don't settle, wait for a real answer or the timeout.
-    };
-
-    try {
-      const result = api.getThreadInfo(threadID, done);
-
-      if (result && typeof result.then === 'function') {
-        // Some APIs resolve the promise with undefined while the real data
-        // comes through the callback. Never let that empty value win.
-        result.then(
-          (info: any) => {
-            if (isInfo(info)) finish(null, info);
-          },
-          (err: any) => finish(err || new Error('getThreadInfo failed.'))
+  // Callback-only API fallback.
+  return withTimeout<ThreadInfo>(
+    new Promise<ThreadInfo>((resolve, reject) => {
+      api.getThreadInfo(threadID, (err: any, info: any) => {
+        if (err) return reject(err);
+        if (isInfo(info)) return resolve(info);
+        reject(
+          new Error('getThreadInfo returned null or invalid group information.')
         );
-      } else if (isInfo(result)) {
-        finish(null, result);
-      }
-    } catch (error) {
-      finish(error);
-    }
-  });
+      });
+    })
+  );
 }
 function getAdminIDs(threadInfo: ThreadInfo): string[] {
   return (threadInfo.adminIDs || [])
@@ -195,7 +198,7 @@ const filteruserCommand: ShadowBot.Command = {
     nonPrefix: false,
   },
 
-  run: async ({ api, event, args }) => {
+  run: async ({ api, event, args, threadsData }: any) => {
     const { threadID, messageID, senderID } = event;
     if (!threadID || !messageID || !senderID) {
       return api.sendMessage(
@@ -314,20 +317,14 @@ const filteruserCommand: ShadowBot.Command = {
                 return;
               }
 
-              const members = currentInfo.userInfo || [];
-
-              // getThreadInfo only gives a thread-wide messageCount, NOT one per
-              // member. Without per-user counts every member would look like 0
-              // messages and get kicked, so abort instead.
-              const hasPerUserCounts = members.some(
-                (user) => typeof user.messageCount === 'number'
-              );
-              if (!hasPerUserCounts) {
+              // Per-member message counts live in the bot DB (threadsData),
+              // exactly like the original GoatBot command. getThreadInfo has none.
+              if (!threadsData || typeof threadsData.get !== 'function') {
                 await api.sendMessage(
                   styleMessage(
                     'Filteruser Error',
                     '⚠️',
-                    'Per-member message counts are not available from getThreadInfo. Operation cancelled so nobody gets removed by mistake.'
+                    'threadsData is not available, so message counts cannot be read. Operation cancelled.'
                   ),
                   threadID,
                   messageID
@@ -335,21 +332,38 @@ const filteruserCommand: ShadowBot.Command = {
                 return;
               }
 
-              const membersCountLess = members
-                .filter((user) => {
-                  const userID = String(user.id);
-                  const count = Number(user.messageCount) || 0;
+              const threadData = await threadsData.get(threadID);
+              const dbMembers: any[] = Array.isArray(threadData?.members)
+                ? threadData.members
+                : [];
+
+              if (dbMembers.length === 0) {
+                await api.sendMessage(
+                  styleMessage(
+                    'Filteruser Error',
+                    '⚠️',
+                    'No stored member data found for this group. Operation cancelled.'
+                  ),
+                  threadID,
+                  messageID
+                );
+                return;
+              }
+
+              const membersCountLess = dbMembers
+                .filter((member: any) => {
+                  const userID = String(member.userID);
 
                   return (
-                    user.type === 'User' &&
+                    Number(member.count) < minimum &&
+                    member.inGroup === true &&
                     userID !== currentBotID &&
-                    !currentAdminIDs.includes(userID) &&
-                    count < minimum
+                    !currentAdminIDs.includes(userID)
                   );
                 })
-                .map((user) => ({
-                  userID: String(user.id),
-                  name: user.name || `User ${user.id}`,
+                .map((member: any) => ({
+                  userID: String(member.userID),
+                  name: member.name || `User ${member.userID}`,
                 }));
 
               if (membersCountLess.length === 0) {
