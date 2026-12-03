@@ -42,6 +42,37 @@ const callApi = (fn) =>
 
 const adminIDsOf = (info) =>
   ((info && info.adminIDs) || []).map((a) => String(a && typeof a === "object" ? a.id : a));
+const fetchThreadInfo = (api, threadID) =>
+  new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value && typeof value === "object" ? value : null);
+    };
+    const timer = setTimeout(() => finish(null), 15000);
+
+    try {
+      const result = api.getThreadInfo(threadID, (err, value) => finish(err ? null : value));
+      if (result && typeof result.then === "function") {
+        result.then((value) => value && finish(value), () => {});
+      }
+    } catch {
+      finish(null);
+    }
+  });
+
+const getThreadInfo = async (api, threadID, tries = 3) => {
+  for (let i = 0; i < tries; i++) {
+    const info = await fetchThreadInfo(api, threadID);
+    if (info) return info;
+    console.error(`[filteruser] getThreadInfo returned null for ${threadID} (attempt ${i + 1}/${tries})`);
+    if (i < tries - 1) await sleep(1000);
+  }
+  console.error(`[filteruser] getThreadInfo failed for ${threadID} after ${tries} attempts`);
+  return null;
+};
 const isUnavailable = (user) => !!user && !!user.type && user.type !== "User";
 
 module.exports = {
@@ -49,7 +80,7 @@ module.exports = {
     name: "filteruser",
     description: "Find unavailable, suspended or disabled accounts in the group and remove them.",
     usage: "/filteruser die",
-    role: 3,
+    role: 1,
     cooldown: 5,
     aliases: ["filteruser", "filter-user"],
   },
@@ -67,7 +98,15 @@ module.exports = {
     }
 
     try {
-      const info = await callApi((cb) => api.getThreadInfo(threadID, cb));
+      const info = await getThreadInfo(api, threadID);
+
+      if (!info) {
+        return api.sendMessage(
+          style("Filter User", "⚠️", "Could not read the group info (the API returned nothing). Please try again in a moment."),
+          threadID,
+          messageID
+        );
+      }
 
       if (info.isGroup === false) {
         return api.sendMessage(
