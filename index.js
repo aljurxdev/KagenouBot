@@ -1,4 +1,5 @@
 
+
 /* @author Aljur Pogoy
  * @moderators: Kenneth Panio, Liane Cagara 
  * @admins: Aljur Pogoy, Kenneth Panio, GeoTeam.
@@ -13,7 +14,7 @@ const { initGoatBot, dispatchGoatMessage, dispatchGoatEvent, dispatchGoatReply, 
 const { MongoClient } = require("mongodb");
 const fs = require("fs-extra");
 const path = require("path");
-const login = require("fbvibex");
+const { login } = require("fca-nx");
 const { handleAuroraCommand, loadAuroraCommands } = require("./core/aurora");
 const chalk = require("chalk");
 /*const chokidar = require("chokidar");*/
@@ -818,12 +819,7 @@ const startListeningForMessages = (api) => {
 
 const startListeningWithAutoRestart = (api) => {
   startListeningForMessages(api);
-  setInterval(() => {
-    console.log(`[LISTENER] Restarting listener (invalidating session #${listenerSessionId})...`);
-    startListeningForMessages(api);
-    console.log(`[LISTENER] New session #${listenerSessionId} is now active.`);
-  }, 3600000);
-  console.log("[LISTENER] Auto-restart scheduled every 1 hour.");
+  console.log("[LISTENER] Listening (reconnect handled by fca-nx).");
 };
 const startBot = async () => {
   loadBannedUsers();
@@ -835,7 +831,7 @@ const startBot = async () => {
     return;
   }
 
-  login({ appState }, (err, api) => {
+  login({ appState }, { listenEvents: true }, (err, api) => {
     if (err) {
       console.error("Fatal error during Facebook login:", err);
       process.exit(1);
@@ -857,6 +853,21 @@ const startBot = async () => {
       autoMarkDelivery: false,
       autoMarkRead: false,
     });
+    const _origSend = api.sendMessage.bind(api);
+    api.sendMessage = (msg, threadID, cb, replyID, ...rest) => {
+      if (typeof cb === "string") {
+        replyID = cb;
+        cb = null;
+      }
+      return _origSend(msg, threadID, cb || null, replyID, ...rest);
+    };
+    api.autoSaveSession(path.join(__dirname, "appstate.dev.json"), {
+      interval: 3 * 60 * 1000,
+      debounce: 30 * 1000,
+      backup: true,
+      maxBackups: 5
+    });
+
     global.botApi = api;
     startListeningWithAutoRestart(api);
   });
