@@ -6,6 +6,7 @@ const AuroraBetaStyler = require(path.join(__dirname, "..", "core", "plugins", "
 
 const footer = "Developed by: **Aljur Pogoy**";
 const TIMEOUT = 30000;
+const INFO_TIMEOUT = 8000;
 const POLL_INTERVAL = 15000;
 const RESTORE_COOLDOWN = 90 * 1000;
 const RETRY_DELAY = 5 * 60 * 1000;
@@ -22,6 +23,7 @@ const retryAfter = new Map();
 const latest = { api: null, database: null };
 let poller = null;
 let polling = false;
+let infoMode = "promise";
 
 const log = (message) => console.log(`[group-settings] ${message}`);
 
@@ -41,9 +43,9 @@ const isPhotoChange = (event) => {
   return /image|photo|picture/i.test(type) || /changed the group (photo|image|picture)/i.test(body);
 };
 
-const callApi = (fn) =>
+const callApi = (fn, ms = TIMEOUT) =>
   new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("Request timed out.")), TIMEOUT);
+    const timer = setTimeout(() => reject(new Error("Request timed out.")), ms);
     const done = (err, value) => {
       clearTimeout(timer);
       if (err) reject(err);
@@ -63,29 +65,50 @@ const callApi = (fn) =>
     }
   });
 
-const fetchName = (api, threadID) =>
-  new Promise((resolve) => {
-    try {
-      api.getThreadInfo(threadID, (err, info) => {
-        if (err || !info) return resolve("");
-        resolve(info.threadName ?? info.name ?? "");
-      });
-    } catch {
-      resolve("");
-    }
-  });
-
 const adminIDsOf = (info) =>
   ((info && info.adminIDs) || []).map((a) => String(a && typeof a === "object" ? a.id : a));
 
+const fetchThreadInfo = async (api, threadID) => {
+  const order = infoMode === "promise" ? ["promise", "callback"] : ["callback", "promise"];
+  let fallback = null;
+
+  for (const mode of order) {
+    try {
+      const info =
+        mode === "promise"
+          ? await callApi(() => api.getThreadInfo(threadID), INFO_TIMEOUT)
+          : await callApi((cb) => api.getThreadInfo(threadID, cb), INFO_TIMEOUT);
+
+      if (info && typeof info === "object") {
+        if (adminIDsOf(info).length > 0) {
+          infoMode = mode;
+          return info;
+        }
+        fallback = fallback || info;
+      }
+    } catch (err) {
+      log(`getThreadInfo (${mode}) failed for ${threadID}: ${err?.message || err}`);
+    }
+  }
+
+  return fallback;
+};
+
+const fetchName = async (api, threadID) => {
+  const info = await fetchThreadInfo(api, threadID);
+  return (info && (info.threadName ?? info.name)) || "";
+};
+
 const getGroupAdminIDs = async (api, threadID) => {
-  try {
-    const info = await callApi((cb) => api.getThreadInfo(threadID, cb));
-    return adminIDsOf(info);
-  } catch (err) {
-    log(`Could not read adminIDs for ${threadID}: ${err?.message || err}`);
+  const info = await fetchThreadInfo(api, threadID);
+  const ids = adminIDsOf(info);
+
+  if (ids.length === 0) {
+    log(`No adminIDs available for ${threadID}`);
     return null;
   }
+
+  return ids;
 };
 
 const isAuthorized = async (api, threadID, author) => {
@@ -95,6 +118,20 @@ const isAuthorized = async (api, threadID, author) => {
   if (!adminIDs) return true;
 
   return adminIDs.includes(String(author));
+};
+
+const fetchPhotoActor = async (api, threadID) => {
+  try {
+    const history = await callApi((cb) => api.getThreadHistory(threadID, 15, null, cb), INFO_TIMEOUT);
+    const changes = (Array.isArray(history) ? history : []).filter((m) => m && m.author && isPhotoChange(m));
+    if (changes.length === 0) return "";
+
+    changes.sort((a, b) => Number(a.timestamp || 0) - Number(b.timestamp || 0));
+    return String(changes[changes.length - 1].author);
+  } catch (err) {
+    log(`Could not read the thread history for ${threadID}: ${err?.message || err}`);
+    return "";
+  }
 };
 
 const reportFailure = (api, threadID, header, what, err) => {
@@ -237,15 +274,10 @@ const setPhotoKey = async (photoCol, threadID, key) => {
 const savePhoto = async (api, database, threadID, eventData) => {
   const photoCol = database.db("threadPhotos");
 
-  let infoUrl = "";
-  try {
-    const info = await callApi((cb) => api.getThreadInfo(threadID, cb));
-    infoUrl = findImageUrl(info);
-    if (!infoUrl) {
-      log(`getThreadInfo has no image URL for ${threadID}. Keys: ${Object.keys(info || {}).join(", ")}`);
-    }
-  } catch (err) {
-    log(`getThreadInfo failed: ${err?.message || err}`);
+  const info = await fetchThreadInfo(api, threadID);
+  const infoUrl = findImageUrl(info);
+  if (!infoUrl) {
+    log(`getThreadInfo has no image URL for ${threadID}. Keys: ${Object.keys(info || {}).join(", ")}`);
   }
 
   const eventUrl = eventData ? await urlFromEvent(api, eventData) : "";
@@ -311,7 +343,7 @@ const checkPhoto = async (api, database, threadID) => {
   busy.add(threadID);
 
   try {
-    const info = await callApi((cb) => api.getThreadInfo(threadID, cb));
+    const info = await fetchThreadInfo(api, threadID);
     const key = keyOf(findImageUrl(info));
     if (!key) return;
 
@@ -323,22 +355,18 @@ const checkPhoto = async (api, database, threadID) => {
     if (key === saved.key) return;
 
     const botID = String(api.getCurrentUserID());
-    const snippet = String(info.snippet || "");
-    const actor =
-      /changed the group (photo|image|picture)/i.test(snippet) && info.snippetSender
-        ? String(info.snippetSender)
-        : "";
-
-    log(`imageSrc changed in ${threadID} (actor: ${actor || "unknown"})`);
-
+    const adminIDs = adminIDsOf(info);
+    const actor = await fetchPhotoActor(api, threadID);
     const cooling = (restoreCooldown.get(threadID) || 0) > Date.now();
+
+    log(`imageSrc changed in ${threadID} (actor: ${actor || "unknown"}, admins: ${adminIDs.length})`);
 
     if (actor === botID || (cooling && !actor)) {
       await setPhotoKey(photoCol, threadID, key);
       return;
     }
 
-    if (actor && adminIDsOf(info).includes(actor)) {
+    if (!actor || adminIDs.length === 0 || adminIDs.includes(actor)) {
       const result = await savePhoto(api, database, threadID, null);
       if (!result.ok) log(`Could not update the saved photo: ${result.reason}`);
       return;
@@ -546,13 +574,19 @@ module.exports = {
         const photo = await savePhoto(api, db, threadID, null);
         await save(col, threadID, { name: currentName, locked: true });
 
+        const adminIDs = await getGroupAdminIDs(api, threadID);
+
         return api.sendMessage(
           style(
             "Group Settings",
             "🔒",
             `Group lock is now ON.\nThread name: ${currentName || "None"}\nGroup photo: ${
               photo.ok ? `Saved to MongoDB (${photo.kb} KB)` : `Not saved. ${photo.reason}`
-            }\nOnly group admins can change the name or photo. Changes by other members are restored.`
+            }\n${
+              adminIDs
+                ? `Group admins found: ${adminIDs.length}. Only they can change the name or photo.`
+                : "Group admins: could not read the admin list, so nothing will be reverted until the bot can read it."
+            }`
           ),
           threadID,
           messageID
@@ -573,6 +607,7 @@ module.exports = {
       if (action === "status") {
         const record = await ensure(api, col, threadID);
         const doc = await db.db("threadPhotos").findOne({ threadID });
+        const adminIDs = await getGroupAdminIDs(api, threadID);
         const kb = doc && doc.photo ? Math.round((doc.photo.length * 0.75) / 1024) : 0;
         return api.sendMessage(
           style(
@@ -580,7 +615,7 @@ module.exports = {
             "📌",
             `Lock: ${record.locked ? "ON" : "OFF"}\nSaved name: ${record.name || "None"}\nSaved photo: ${
               kb ? `Yes (${kb} KB)` : "None"
-            }`
+            }\nGroup admins found: ${adminIDs ? adminIDs.length : "could not read"}`
           ),
           threadID,
           messageID
@@ -629,4 +664,3 @@ module.exports = {
     }
   },
 };
-
