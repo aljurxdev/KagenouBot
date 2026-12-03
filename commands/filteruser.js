@@ -296,6 +296,47 @@ async function dieWithoutThreadInfo(api, threadID, messageID, senderID, threadIn
     },
   });
 }
+async function runDebug(api, threadID, messageID, context, threadsData) {
+  const lines = [];
+  lines.push(`context keys: ${Object.keys(context).join(', ')}`);
+  lines.push(`botID: ${String(api.getCurrentUserID())}`);
+  lines.push(`threadsData: ${threadsData && typeof threadsData.get === 'function' ? 'available' : 'missing'}`);
+  for (const name of [
+    'getThreadInfo',
+    'getThreadList',
+    'getUserInfo',
+    'removeUserFromGroup',
+  ]) {
+    lines.push(`api.${name}: ${typeof api[name]}`);
+  }
+  const attempts = [
+    ['(threadID)', () => api.getThreadInfo(threadID)],
+    ['(threadID, messageID)', () => api.getThreadInfo(threadID, messageID)],
+  ];
+  for (const [label, call] of attempts) {
+    try {
+      const result = call();
+      const value = result && typeof result.then === 'function'
+        ? await withTimeout(result, `getThreadInfo ${label}`, 8000)
+        : result;
+      lines.push(`getThreadInfo ${label}: ${describeValue(value)}`);
+    }
+    catch (error) {
+      lines.push(`getThreadInfo ${label} threw: ${error?.message || error}`);
+    }
+  }
+  if (threadsData && typeof threadsData.get === 'function') {
+    try {
+      const data = await threadsData.get(threadID);
+      lines.push(`threadsData.get: ${describeValue(data)}, members: ${Array.isArray(data?.members) ? data.members.length : 'none'}`);
+    }
+    catch (error) {
+      lines.push(`threadsData.get threw: ${error?.message || error}`);
+    }
+  }
+  console.log('[filteruser] debug:\n' + lines.join('\n'));
+  return api.sendMessage(styleMessage('Filteruser Debug', '🔧', lines.join('\n')), threadID, messageID);
+}
 const filteruserCommand = {
   config: {
     name: 'filteruser',
@@ -307,13 +348,17 @@ const filteruserCommand = {
     author: 'NTKhang | Aljur Pogoy',
     nonPrefix: false,
   },
-  run: async ({ api, event, args, threadsData }) => {
+  run: async (context) => {
+    const { api, event, args, threadsData } = context;
     const { threadID, messageID, senderID } = event;
     if (!threadID || !messageID || !senderID) {
       return api.sendMessage(styleMessage('Filteruser Error', '❌', 'Missing threadID, messageID, or senderID in event.'), threadID, messageID);
     }
     const botID = String(api.getCurrentUserID());
     const argument = String(args[0] ?? '').trim().toLowerCase();
+    if (argument === 'debug') {
+      return runDebug(api, threadID, messageID, context, threadsData);
+    }
     let threadInfo;
     let typesUnavailable = false;
     try {
