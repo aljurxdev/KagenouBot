@@ -1,5 +1,4 @@
 
-
 /* @author Aljur Pogoy
  * @moderators: Kenneth Panio, Liane Cagara 
  * @admins: Aljur Pogoy, Kenneth Panio, GeoTeam.
@@ -861,12 +860,6 @@ const startBot = async () => {
       }
       return _origSend(msg, threadID, cb || null, replyID, ...rest);
     };
-    api.autoSaveSession(path.join(__dirname, "appstate.dev.json"), {
-      interval: 3 * 60 * 1000,
-      debounce: 30 * 1000,
-      backup: true,
-      maxBackups: 5
-    });
 
     global.botApi = api;
     startListeningWithAutoRestart(api);
