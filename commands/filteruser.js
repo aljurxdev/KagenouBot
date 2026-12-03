@@ -212,6 +212,90 @@ async function removeMembers(api, threadID, members, minimum) {
   }
   return msg.trim();
 }
+function loadInfoFromDatabase(data) {
+  if (!data || !Array.isArray(data.members) || !Array.isArray(data.adminIDs)) {
+    return null;
+  }
+  return {
+    adminIDs: data.adminIDs,
+    userInfo: data.members
+      .filter((member) => member.inGroup === true)
+      .map((member) => ({
+      id: String(member.userID),
+      name: member.name,
+      type: 'User',
+      messageCount: Number(member.count) || 0,
+    })),
+  };
+}
+function getUserInfoMap(api, ids) {
+  return withTimeout(new Promise((resolve, reject) => {
+    const result = api.getUserInfo(ids, (err, data) => {
+      if (err)
+        return reject(err);
+      resolve(data);
+    });
+    if (result && typeof result.then === 'function') {
+      result.then(resolve, reject);
+    }
+  }), 'getUserInfo');
+}
+function looksLocked(info) {
+  return (!!info &&
+    info.name === 'Facebook user' &&
+    !info.profileUrl &&
+    !info.vanity);
+}
+async function dieWithoutThreadInfo(api, threadID, messageID, senderID, threadInfo, botID, adminIDs) {
+  const candidates = (threadInfo.userInfo || [])
+    .map((user) => ({
+    userID: String(user.id),
+    name: user.name || `User ${user.id}`,
+  }))
+    .filter((user) => user.userID !== botID && !adminIDs.includes(user.userID));
+  const locked = [];
+  for (let i = 0; i < candidates.length; i += 50) {
+    const chunk = candidates.slice(i, i + 50);
+    const map = await getUserInfoMap(api, chunk.map((user) => user.userID));
+    if (!map || typeof map !== 'object') {
+      throw new Error('getUserInfo returned null or invalid information.');
+    }
+    for (const user of chunk) {
+      if (looksLocked(map[user.userID]))
+        locked.push(user);
+    }
+  }
+  if (locked.length === 0) {
+    return api.sendMessage(styleMessage('Filteruser Result', '✅', 'There are no unavailable accounts.'), threadID, messageID);
+  }
+  const promptMessage = styleMessage('Filteruser Confirm', '⚠️', `Group info is unavailable, so accounts were checked by profile instead.\nFound ${locked.length} account(s) that look locked (no name, no profile).\n\nReact with 👍 or ✅ to remove them.\nReact with 👎 or ❌ to cancel.`);
+  const messageInfo = await new Promise((resolve, reject) => {
+    api.sendMessage(promptMessage, threadID, (err, info) => {
+      if (err)
+        return reject(err);
+      if (!info?.messageID) {
+        return reject(new Error('Could not retrieve confirmation message ID.'));
+      }
+      resolve(info);
+    }, messageID);
+  });
+  const normalizedMessageID = normalizeMessageID(messageInfo.messageID);
+  getReactionStore().set(normalizedMessageID, {
+    messageID: normalizedMessageID,
+    threadID,
+    authorID: String(senderID),
+    callback: async ({ api, threadID, messageID }) => {
+      try {
+        const result = await removeMembers(api, threadID, locked);
+        await api.sendMessage(styleMessage('Filteruser Result', '✅', result), threadID, messageID);
+      }
+      catch (error) {
+        console.error('[filteruser] Locked account removal error:', error);
+        await api.sendMessage(styleMessage('Filteruser Error', '❌', `Operation failed:\n${error.message || error}`), threadID, messageID);
+      }
+    },
+  });
+}
 const filteruserCommand = {
   config: {
     name: 'filteruser',
@@ -231,11 +315,27 @@ const filteruserCommand = {
     const botID = String(api.getCurrentUserID());
     const argument = String(args[0] ?? '').trim().toLowerCase();
     let threadInfo;
+    let typesUnavailable = false;
     try {
       threadInfo = await fetchGroupInfo(api, threadID, threadsData, argument === 'die', messageID);
     }
     catch (error) {
-      return api.sendMessage(styleMessage('Filteruser Error', '❌', `Failed to retrieve group information:\n${error.message || error}`), threadID, messageID);
+      let recovered = null;
+      if (argument === 'die' && threadsData && typeof threadsData.get === 'function') {
+        try {
+          recovered = loadInfoFromDatabase(await threadsData.get(threadID));
+        }
+        catch (dbError) {
+          console.error('[filteruser] threadsData fallback failed:', dbError);
+        }
+      }
+      if (recovered) {
+        threadInfo = recovered;
+        typesUnavailable = true;
+      }
+      else {
+        return api.sendMessage(styleMessage('Filteruser Error', '❌', `Failed to retrieve group information:\n${error.message || error}`), threadID, messageID);
+      }
     }
     const adminIDs = getAdminIDs(threadInfo);
     if (!adminIDs.includes(botID)) {
@@ -317,6 +417,15 @@ const filteruserCommand = {
       return;
     }
     if (argument === 'die') {
+      if (typesUnavailable) {
+        try {
+          return await dieWithoutThreadInfo(api, threadID, messageID, String(senderID), threadInfo, botID, adminIDs);
+        }
+        catch (error) {
+          console.error('[filteruser] Locked account lookup error:', error);
+          return api.sendMessage(styleMessage('Filteruser Error', '❌', `Failed to check accounts:\n${error.message || error}`), threadID, messageID);
+        }
+      }
       try {
         const membersBlocked = (threadInfo.userInfo || [])
           .filter((user) => {
