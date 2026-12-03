@@ -1,80 +1,139 @@
-
-const AuroraBetaStyler = require('@aurora/styler');
-
+const stylerModule = require('@aurora/styler');
+const AuroraBetaStyler = stylerModule.default || stylerModule;
 function sleep(time) {
   return new Promise((resolve) => setTimeout(resolve, time));
 }
-
 const FOOTER = 'Developed by: **Aljur Pogoy**';
 const API_TIMEOUT = 15000;
 const REMOVE_DELAY = 700;
-
+const CALLBACK_TIMEOUT = 4000;
+const RETRY_COUNT = 3;
+const RETRY_DELAY = 1000;
 function getReactionStore() {
-  if (!(global.reactionData instanceof Map)) {
-    global.reactionData = new Map();
+  const root = globalThis;
+  if (!(root.reactionData instanceof Map)) {
+    root.reactionData = new Map();
   }
-
-  return global.reactionData;
+  return root.reactionData;
 }
-
 function normalizeMessageID(messageID) {
   return String(messageID).trim().replace(/\s+/g, '');
 }
-
-function callApi(fn) {
+function extractThreadInfo(value, threadID) {
+  const looksLikeInfo = (v) => !!v &&
+    typeof v === 'object' &&
+    (Array.isArray(v.userInfo) ||
+      Array.isArray(v.adminIDs) ||
+      Array.isArray(v.participantIDs));
+  if (looksLikeInfo(value))
+    return value;
+  for (const key of ['threadInfo', 'data', 'info', 'result', threadID]) {
+    if (value && looksLikeInfo(value[key]))
+      return value[key];
+  }
+  return null;
+}
+function describeValue(value) {
+  if (value === null)
+    return 'null';
+  if (value === undefined)
+    return 'undefined';
+  if (typeof value !== 'object')
+    return `${typeof value}: ${String(value)}`;
+  return `object keys: [${Object.keys(value).slice(0, 15).join(', ')}]`;
+}
+function withTimeout(promise, label, ms = API_TIMEOUT) {
   return new Promise((resolve, reject) => {
-    let settled = false;
-
-    const timer = setTimeout(() => {
-      done(new Error('API request timed out.'));
-    }, API_TIMEOUT);
-
-    const done = (err, value) => {
-      if (settled) return;
-
-      settled = true;
+    const timer = setTimeout(() => reject(new Error(`${label} timed out.`)), ms);
+    promise.then((value) => {
       clearTimeout(timer);
-
-      if (err) return reject(err);
-
-      if (value == null || typeof value !== 'object') {
-        return reject(new Error('API returned null or invalid information.'));
-      }
-
       resolve(value);
-    };
-
-    try {
-      const result = fn(done);
-
-      if (result && typeof result.then === 'function') {
-        result.then(
-          (value) => done(null, value),
-          (err) => done(err || new Error('API request failed.'))
-        );
-      }
-    } catch (error) {
-      done(error);
-    }
+    }, (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
   });
 }
-
-function getThreadInfo(api, threadID) {
-  return callApi((callback) => api.getThreadInfo(threadID, callback));
+async function getThreadInfoOnce(api, threadID, diagnostics, messageID, tryCallback = true) {
+  if (messageID) {
+    try {
+      const result = api.getThreadInfo(threadID, messageID);
+      const value = result && typeof result.then === 'function'
+        ? await withTimeout(result, 'getThreadInfo (id, messageID)')
+        : result;
+      const info = extractThreadInfo(value, threadID);
+      if (info)
+        return info;
+      diagnostics.push(`(threadID, messageID) -> ${describeValue(value)}`);
+    }
+    catch (error) {
+      diagnostics.push(`(threadID, messageID) threw: ${error?.message || error}`);
+    }
+  }
+  const ids = [threadID];
+  if (String(threadID) !== threadID)
+    ids.push(String(threadID));
+  for (const id of ids) {
+    try {
+      const result = api.getThreadInfo(id);
+      const value = result && typeof result.then === 'function'
+        ? await withTimeout(result, 'getThreadInfo (promise)')
+        : result;
+      const info = extractThreadInfo(value, threadID);
+      if (info)
+        return info;
+      diagnostics.push(`promise style -> ${describeValue(value)}`);
+    }
+    catch (error) {
+      diagnostics.push(`promise style threw: ${error?.message || error}`);
+    }
+  }
+  if (!tryCallback)
+    return null;
+  try {
+    const value = await withTimeout(new Promise((resolve, reject) => {
+      const maybePromise = api.getThreadInfo(threadID, (err, data) => {
+        if (err && !extractThreadInfo(err, threadID))
+          return reject(err);
+        resolve(err && !data ? err : data);
+      });
+      if (maybePromise && typeof maybePromise.then === 'function') {
+        maybePromise.then((data) => {
+          if (extractThreadInfo(data, threadID))
+            resolve(data);
+        }, reject);
+      }
+    }), 'getThreadInfo (callback)', CALLBACK_TIMEOUT);
+    const info = extractThreadInfo(value, threadID);
+    if (info)
+      return info;
+    diagnostics.push(`callback style -> ${describeValue(value)}`);
+  }
+  catch (error) {
+    diagnostics.push(`callback style threw: ${error?.message || error}`);
+  }
+  return null;
 }
-
+async function getThreadInfo(api, threadID, messageID) {
+  const diagnostics = [`threadID: ${String(threadID)} (${typeof threadID})`];
+  for (let attempt = 1; attempt <= RETRY_COUNT; attempt++) {
+    const info = await getThreadInfoOnce(api, threadID, diagnostics, messageID, attempt === 1);
+    if (info)
+      return info;
+    if (attempt < RETRY_COUNT)
+      await sleep(RETRY_DELAY);
+  }
+  console.error(`[filteruser] getThreadInfo failed for thread ${threadID}:\n  ` +
+    diagnostics.join('\n  '));
+  throw new Error(`getThreadInfo returned null or invalid group information.\n${diagnostics.slice(0, 5).join('\n')}`);
+}
 function getAdminIDs(threadInfo) {
   return (threadInfo.adminIDs || [])
-    .map((admin) =>
-      String(
-        typeof admin === 'object' && admin !== null
-          ? admin.id
-          : admin
-      )
-    )
+    .map((admin) => String(typeof admin === 'object' && admin !== null
+    ? admin.id
+    : admin))
     .filter((id) => id && id !== 'undefined');
 }
-
 function styleMessage(headerText, headerSymbol, bodyText) {
   return AuroraBetaStyler.styleOutput({
     headerText,
@@ -85,55 +144,74 @@ function styleMessage(headerText, headerSymbol, bodyText) {
     footerText: FOOTER,
   });
 }
-
-async function fetchGroupInfo(api, threadID) {
-  const info = await getThreadInfo(api, threadID);
-
+async function fetchGroupInfo(api, threadID, threadsData, requireAccountTypes = false, messageID) {
+  let info = null;
+  let failure = null;
+  try {
+    info = await getThreadInfo(api, threadID, messageID);
+  }
+  catch (error) {
+    failure = error;
+  }
+  if (!info && !requireAccountTypes && threadsData && typeof threadsData.get === 'function') {
+    try {
+      const data = await threadsData.get(threadID);
+      if (data && Array.isArray(data.members) && Array.isArray(data.adminIDs)) {
+        info = {
+          adminIDs: data.adminIDs,
+          userInfo: data.members
+            .filter((member) => member.inGroup === true)
+            .map((member) => ({
+            id: String(member.userID),
+            name: member.name,
+            type: 'User',
+            messageCount: Number(member.count) || 0,
+          })),
+        };
+      }
+    }
+    catch (error) {
+      console.error('[filteruser] threadsData fallback failed:', error);
+    }
+  }
+  if (!info)
+    throw failure || new Error('Group information is unavailable.');
   if (!Array.isArray(info.userInfo)) {
     throw new Error('Group member information is unavailable.');
   }
-
   return info;
 }
-
 async function removeMembers(api, threadID, members, minimum) {
   const errors = [];
   let successCount = 0;
-
   for (const member of members) {
     try {
       await api.removeUserFromGroup(member.userID, threadID);
       successCount++;
-    } catch (error) {
+    }
+    catch (error) {
       errors.push(member.name || `User ${member.userID}`);
       console.error(`[filteruser] Failed to remove ${member.userID}:`, error);
     }
-
     await sleep(REMOVE_DELAY);
   }
-
   let msg = '';
-
   if (successCount > 0) {
     msg += minimum !== undefined
       ? `✅ Successfully removed ${successCount} members with less than ${minimum} messages.\n`
       : `✅ Successfully removed ${successCount} unavailable accounts.\n`;
   }
-
   if (errors.length > 0) {
     msg += `\n❌ Could not remove ${errors.length} members:\n`;
     msg += errors.join('\n');
   }
-
   if (!msg) {
     msg = minimum !== undefined
       ? `✅ There are no members with less than ${minimum} messages.`
       : '✅ There are no unavailable accounts.';
   }
-
   return msg.trim();
 }
-
 const filteruserCommand = {
   config: {
     name: 'filteruser',
@@ -142,311 +220,153 @@ const filteruserCommand = {
     aliases: [],
     category: 'box chat',
     role: 1,
-    author: 'Aljur Pogoy',
+    author: 'NTKhang | Aljur Pogoy',
     nonPrefix: false,
   },
-
-  run: async ({ api, event, args }) => {
+  run: async ({ api, event, args, threadsData }) => {
     const { threadID, messageID, senderID } = event;
-
     if (!threadID || !messageID || !senderID) {
-      return api.sendMessage(
-        styleMessage(
-          'Filteruser Error',
-          '❌',
-          'Missing threadID, messageID, or senderID in event.'
-        ),
-        threadID,
-        messageID
-      );
+      return api.sendMessage(styleMessage('Filteruser Error', '❌', 'Missing threadID, messageID, or senderID in event.'), threadID, messageID);
     }
-
     const botID = String(api.getCurrentUserID());
-
-    let threadInfo;
-
-    try {
-      threadInfo = await fetchGroupInfo(api, threadID);
-    } catch (error) {
-      return api.sendMessage(
-        styleMessage(
-          'Filteruser Error',
-          '❌',
-          `Failed to retrieve group information:\n${error.message || error}`
-        ),
-        threadID,
-        messageID
-      );
-    }
-
-    const adminIDs = getAdminIDs(threadInfo);
-
-    if (!adminIDs.includes(botID)) {
-      return api.sendMessage(
-        styleMessage(
-          'Filteruser Error',
-          '⚠️',
-          'Please add the bot as a group admin to use this command.'
-        ),
-        threadID,
-        messageID
-      );
-    }
-
     const argument = String(args[0] ?? '').trim().toLowerCase();
-
+    let threadInfo;
+    try {
+      threadInfo = await fetchGroupInfo(api, threadID, threadsData, argument === 'die', messageID);
+    }
+    catch (error) {
+      return api.sendMessage(styleMessage('Filteruser Error', '❌', `Failed to retrieve group information:\n${error.message || error}`), threadID, messageID);
+    }
+    const adminIDs = getAdminIDs(threadInfo);
+    if (!adminIDs.includes(botID)) {
+      return api.sendMessage(styleMessage('Filteruser Error', '⚠️', 'Please add the bot as a group admin to use this command.'), threadID, messageID);
+    }
     if (/^\d+$/.test(argument)) {
       const minimum = Number(argument);
-
       if (!Number.isSafeInteger(minimum) || minimum < 0) {
-        return api.sendMessage(
-          styleMessage(
-            'Filteruser Error',
-            '❌',
-            'Please provide a valid non-negative integer.'
-          ),
-          threadID,
-          messageID
-        );
+        return api.sendMessage(styleMessage('Filteruser Error', '❌', 'Please provide a valid non-negative integer.'), threadID, messageID);
       }
-
-      const promptMessage = styleMessage(
-        'Filteruser Confirm',
-        '⚠️',
-        `Are you sure you want to remove group members with less than ${minimum} messages?\n\nReact with 👍 or ✅ to confirm.\nReact with 👎 or ❌ to cancel.`
-      );
-
+      const promptMessage = styleMessage('Filteruser Confirm', '⚠️', `Are you sure you want to remove group members with less than ${minimum} messages?\n\nReact with 👍 or ✅ to confirm.\nReact with 👎 or ❌ to cancel.`);
       try {
         const messageInfo = await new Promise((resolve, reject) => {
-          api.sendMessage(
-            promptMessage,
-            threadID,
-            (err, info) => {
-              if (err) return reject(err);
-
-              if (!info || !info.messageID) {
-                return reject(
-                  new Error('Could not retrieve confirmation message ID.')
-                );
-              }
-
-              resolve(info);
-            },
-            messageID
-          );
+          api.sendMessage(promptMessage, threadID, (err, info) => {
+            if (err)
+              return reject(err);
+            if (!info?.messageID) {
+              return reject(new Error('Could not retrieve confirmation message ID.'));
+            }
+            resolve(info);
+          }, messageID);
         });
-
         const normalizedMessageID = normalizeMessageID(messageInfo.messageID);
-
         getReactionStore().set(normalizedMessageID, {
           messageID: normalizedMessageID,
           threadID,
           authorID: String(senderID),
-
-          callback: async ({ api, event, threadID, messageID, senderID }) => {
+          callback: async ({ api, event, threadID, messageID, senderID, }) => {
             try {
-              const currentInfo = await fetchGroupInfo(api, threadID);
+              const currentInfo = await fetchGroupInfo(api, threadID, threadsData, false, messageID);
               const currentAdminIDs = getAdminIDs(currentInfo);
               const currentBotID = String(api.getCurrentUserID());
-
               if (!currentAdminIDs.includes(currentBotID)) {
-                return api.sendMessage(
-                  styleMessage(
-                    'Filteruser Error',
-                    '⚠️',
-                    'The bot is no longer a group admin. Operation cancelled.'
-                  ),
-                  threadID,
-                  messageID
-                );
+                await api.sendMessage(styleMessage('Filteruser Error', '⚠️', 'The bot is no longer a group admin. Operation cancelled.'), threadID, messageID);
+                return;
               }
-
-              const members = currentInfo.userInfo || [];
-
-              const membersCountLess = members
-                .filter((user) => {
-                  const userID = String(user.id);
-                  const count = Number(user.messageCount) || 0;
-
-                  return (
-                    user.type === 'User' &&
-                    userID !== currentBotID &&
-                    !currentAdminIDs.includes(userID) &&
-                    count < minimum
-                  );
-                })
-                .map((user) => ({
-                  userID: String(user.id),
-                  name: user.name || `User ${user.id}`,
-                }));
-
+              if (!threadsData || typeof threadsData.get !== 'function') {
+                await api.sendMessage(styleMessage('Filteruser Error', '⚠️', 'threadsData is not available, so message counts cannot be read. Operation cancelled.'), threadID, messageID);
+                return;
+              }
+              const threadData = await threadsData.get(threadID);
+              const dbMembers = Array.isArray(threadData?.members)
+                ? threadData.members
+                : [];
+              if (dbMembers.length === 0) {
+                await api.sendMessage(styleMessage('Filteruser Error', '⚠️', 'No stored member data found for this group. Operation cancelled.'), threadID, messageID);
+                return;
+              }
+              const membersCountLess = dbMembers
+                .filter((member) => {
+                const userID = String(member.userID);
+                return (Number(member.count) < minimum &&
+                  member.inGroup === true &&
+                  userID !== currentBotID &&
+                  !currentAdminIDs.includes(userID));
+              })
+                .map((member) => ({
+                userID: String(member.userID),
+                name: member.name || `User ${member.userID}`,
+              }));
               if (membersCountLess.length === 0) {
-                return api.sendMessage(
-                  styleMessage(
-                    'Filteruser Result',
-                    '✅',
-                    `There are no members with less than ${minimum} messages.`
-                  ),
-                  threadID,
-                  messageID
-                );
+                await api.sendMessage(styleMessage('Filteruser Result', '✅', `There are no members with less than ${minimum} messages.`), threadID, messageID);
+                return;
               }
-
-              const result = await removeMembers(
-                api,
-                threadID,
-                membersCountLess,
-                minimum
-              );
-
-              return api.sendMessage(
-                styleMessage('Filteruser Result', '✅', result),
-                threadID,
-                messageID
-              );
-            } catch (error) {
+              const result = await removeMembers(api, threadID, membersCountLess, minimum);
+              await api.sendMessage(styleMessage('Filteruser Result', '✅', result), threadID, messageID);
+            }
+            catch (error) {
               console.error('[filteruser] Confirmation error:', error);
-
-              return api.sendMessage(
-                styleMessage(
-                  'Filteruser Error',
-                  '❌',
-                  `Operation failed:\n${error.message || error}`
-                ),
-                threadID,
-                messageID
-              );
+              await api.sendMessage(styleMessage('Filteruser Error', '❌', `Operation failed:\n${error.message || error}`), threadID, messageID);
             }
           },
         });
-      } catch (error) {
-        console.error('[filteruser] Confirmation setup error:', error);
-
-        return api.sendMessage(
-          styleMessage(
-            'Filteruser Error',
-            '❌',
-            `Could not create confirmation message:\n${error.message || error}`
-          ),
-          threadID,
-          messageID
-        );
       }
-
+      catch (error) {
+        console.error('[filteruser] Confirmation setup error:', error);
+        return api.sendMessage(styleMessage('Filteruser Error', '❌', `Could not create confirmation message:\n${error.message || error}`), threadID, messageID);
+      }
       return;
     }
-
     if (argument === 'die') {
       try {
         const membersBlocked = (threadInfo.userInfo || [])
           .filter((user) => {
-            const userID = String(user.id);
-
-            return (
-              user.type !== 'User' &&
-              userID !== botID &&
-              !adminIDs.includes(userID)
-            );
-          })
+          const userID = String(user.id);
+          return (user.type !== 'User' &&
+            userID !== botID &&
+            !adminIDs.includes(userID));
+        })
           .map((user) => ({
-            userID: String(user.id),
-            name: user.name || `User ${user.id}`,
-          }));
-
+          userID: String(user.id),
+          name: user.name || `User ${user.id}`,
+        }));
         if (membersBlocked.length === 0) {
-          return api.sendMessage(
-            styleMessage(
-              'Filteruser Result',
-              '✅',
-              'There are no unavailable accounts.'
-            ),
-            threadID,
-            messageID
-          );
+          return api.sendMessage(styleMessage('Filteruser Result', '✅', 'There are no unavailable accounts.'), threadID, messageID);
         }
-
         const result = await removeMembers(api, threadID, membersBlocked);
-
-        return api.sendMessage(
-          styleMessage('Filteruser Result', '✅', result),
-          threadID,
-          messageID
-        );
-      } catch (error) {
+        return api.sendMessage(styleMessage('Filteruser Result', '✅', result), threadID, messageID);
+      }
+      catch (error) {
         console.error('[filteruser] Die filter error:', error);
-
-        return api.sendMessage(
-          styleMessage(
-            'Filteruser Error',
-            '❌',
-            `Failed to filter unavailable accounts:\n${error.message || error}`
-          ),
-          threadID,
-          messageID
-        );
+        return api.sendMessage(styleMessage('Filteruser Error', '❌', `Failed to filter unavailable accounts:\n${error.message || error}`), threadID, messageID);
       }
     }
-
-    return api.sendMessage(
-      styleMessage(
-        'Filteruser Error',
-        '❌',
-        `Invalid usage.\n\nUsage: ${filteruserCommand.config.usage}`
-      ),
-      threadID,
-      messageID
-    );
+    return api.sendMessage(styleMessage('Filteruser Error', '❌', `Invalid usage.\n\nUsage: ${filteruserCommand.config.usage}`), threadID, messageID);
   },
-
   onReaction: async ({ api, event, reaction }) => {
     const { threadID, messageID, senderID } = event;
-
-    if (!threadID || !messageID || !senderID) return;
-
+    if (!threadID || !messageID || !senderID)
+      return;
     const normalizedMessageID = normalizeMessageID(messageID);
     const reactionStore = getReactionStore();
     const reactionData = reactionStore.get(normalizedMessageID);
-
-    if (!reactionData) return;
-
-    if (
-      String(reactionData.authorID) !== String(senderID) ||
-      String(reactionData.threadID) !== String(threadID)
-    ) {
+    if (!reactionData)
+      return;
+    if (String(reactionData.authorID) !== String(senderID) ||
+      String(reactionData.threadID) !== String(threadID)) {
       return;
     }
-
     const acceptedReactions = ['👍', '✅'];
     const cancelledReactions = ['👎', '❌'];
-
-    if (
-      !acceptedReactions.includes(reaction) &&
-      !cancelledReactions.includes(reaction)
-    ) {
+    if (!acceptedReactions.includes(reaction) &&
+      !cancelledReactions.includes(reaction)) {
       return;
     }
-
     reactionStore.delete(normalizedMessageID);
-
     if (cancelledReactions.includes(reaction)) {
-      return api.sendMessage(
-        styleMessage(
-          'Filteruser Cancelled',
-          '❌',
-          'The operation has been cancelled.'
-        ),
-        threadID
-      );
+      return api.sendMessage(styleMessage('Filteruser Cancelled', '❌', 'The operation has been cancelled.'), threadID);
     }
-
-    console.log(
-      '[filteruser] Confirmation received:',
-      normalizedMessageID,
-      'by',
-      senderID
-    );
-
-    return reactionData.callback({
+    console.log('[filteruser] Confirmation received:', normalizedMessageID, 'by', senderID);
+    await reactionData.callback({
       api,
       event,
       threadID,
@@ -455,5 +375,5 @@ const filteruserCommand = {
     });
   },
 };
-
 module.exports = filteruserCommand;
+module.exports.default = filteruserCommand;
