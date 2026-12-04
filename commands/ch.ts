@@ -10,9 +10,9 @@ const formatUptime = (seconds: number): string => {
 
 const pingCommand: ShadowBot.Command = {
   config: {
-    name: "ping",
+    name: "ch",
     description: "Checks the bot's response time and status",
-    usage: "/ping",
+    usage: "/ch",
     aliases: [],
     category: "Utility",
     cooldown: 5
@@ -65,7 +65,7 @@ const pingCommand: ShadowBot.Command = {
 
     const styled = (body: string) =>
       AuroraBetaStyler.styleOutput({
-        headerText: "Pong!",
+        headerText: "Checked!",
         headerSymbol: "🏓",
         headerStyle: "bold",
         bodyText: body,
