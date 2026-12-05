@@ -27,6 +27,15 @@
     "-"
   ],
   "DiscordMode": false,
+  "TelegramMode": true,
+  "telegram": {
+  "admins": ["5555399762"],
+  "moderators": ["5555399762"],
+  "developers": ["5555399762"],
+  "vips": ["5555399762"],
+  "replyUnknownInGroups": false,
+  "useAuroraCommands": true
+  }
   "dashboardPassword": "DASHBOARD_PASSWORD",
   "botName": "KagenouBot",
   "mongoUri": "MONGO_URI"
