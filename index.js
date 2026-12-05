@@ -242,12 +242,6 @@ try {
     require("./Discord/index");
     process.exit(0);
   }
-
-  if (global.config.TelegramMode) {
-    console.log("[BOOT] TelegramMode ON → starting Telegram bot only…");
-    require("./telegram/index");
-    process.exit(0);
-  }
 } catch (error) {
   console.error("[CONFIG] Error loading config.json:", error);
   global.config = {
@@ -825,6 +819,19 @@ const startBot = async () => {
   await initProfanityFilter();
   await connectDB();
   await initGoatBot();
+
+  if (global.config.TelegramMode || process.env.TELEGRAM_BOT_TOKEN) {
+    try {
+      await require("./TelegramBot").start();
+    } catch (e) {
+      global.log.error("[Telegram] " + e.message);
+    }
+  }
+  if (global.config.TelegramMode) {
+    console.log("[BOT] TelegramMode ON → Facebook login skipped.");
+    return;
+  }
+
   if (dashboardOnly) {
     console.log("[BOT] Dashboard-only mode active.");
     return;
