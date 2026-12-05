@@ -1,12 +1,3 @@
-/**
- * TelegramBot/index.js  -  entry point
- *
- *   require("./TelegramBot").start()
- *
- * Wiring:  Telegram client --(updates)--> eventAdapter --(fca-style events)--> commandAdapter
- *                                                                                   |
- *   your existing commands/  <----------- api (apiWrapper: fca methods on Telegram) -+
- */
 const { createClient } = require("./telegramClient");
 const { createApiWrapper } = require("./wrappers/apiWrapper");
 const { createCommandAdapter } = require("./adapters/commandAdapter");
