@@ -35,7 +35,7 @@
   "vips": ["5555399762"],
   "replyUnknownInGroups": false,
   "useAuroraCommands": true
-  }
+  },
   "dashboardPassword": "DASHBOARD_PASSWORD",
   "botName": "KagenouBot",
   "mongoUri": "MONGO_URI"
