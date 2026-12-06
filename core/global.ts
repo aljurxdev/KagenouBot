@@ -13,6 +13,7 @@ declare global {
       disabled?: boolean;
       category?: string;
       nsfw?: boolean;
+      TelegramRole?: boolean;
     }
 
     interface UserData {
