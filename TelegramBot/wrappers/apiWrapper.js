@@ -14,8 +14,6 @@ const MEDIA = {
   animation: ["sendAnimation", "animation"],
   document: ["sendDocument", "document"],
 };
-
-// Telegram only allows a fixed emoji set for reactions; map common FB ones.
 const REACTION_MAP = {
   "✅": "👍", "✔": "👌", "❌": "👎", "😂": "🤣", "😆": "😁", "😮": "😱",
   "⏳": "🤔", "😠": "😡", "💖": "❤", "👍🏻": "👍",
