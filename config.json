@@ -33,7 +33,7 @@
   "moderators": ["5555399762"],
   "developers": ["5555399762"],
   "vips": ["5555399762"],
-  "replyUnknownInGroups": false,
+  "replyUnknownInGroups": true,
   "useAuroraCommands": true
   },
   "dashboardPassword": "DASHBOARD_PASSWORD",
