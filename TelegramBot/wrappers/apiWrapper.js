@@ -1,5 +1,5 @@
 /**
-* @Note Do Not Modified This File.
+* @Note Do Not Modify This File.
 * @TelegramBotApiWrapper
 */
 const path = require("path");
