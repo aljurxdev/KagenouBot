@@ -1,3 +1,7 @@
+/**
+ * @Note Do Not Modfiy This File.
+ */
+
 const { createClient } = require("./telegramClient");
 const { createApiWrapper } = require("./wrappers/apiWrapper");
 const { createCommandAdapter } = require("./adapters/commandAdapter");
@@ -18,7 +22,7 @@ async function publishCommandMenu(client) {
     if (seen.has(cmd) || !/^[a-z0-9_]{1,32}$/.test(name)) continue;
     seen.add(cmd);
     const cfg = cmd.config || {};
-    if ((cfg.role ?? cmd.role ?? 0) > 0 || cfg.nsfw) continue;
+    if (((cfg.role ?? cmd.role ?? 0) > 0 && cfg.TelegramRole !== true) || cfg.nsfw) continue;
     const desc = [cfg.description, cmd.description].find((d) => typeof d === "string" && d.trim());
     list.push({ command: name, description: (desc || "No description").trim().slice(0, 256) });
   }
@@ -29,16 +33,15 @@ async function publishCommandMenu(client) {
     log.warn(`Could not set the command menu: ${e.message}`);
   }
 }
-
 function readConfig() {
   const c = (global.config && global.config.telegram) || {};
   return {
     token: process.env.TELEGRAM_BOT_TOKEN || c.token || null,
     pollTimeout: c.pollTimeout || 30,
     setCommandMenu: c.setCommandMenu !== false,
+    debug: c.debug === true,
   };
 }
-
 async function start() {
   if (running) return running;
   const cfg = readConfig();
@@ -53,6 +56,9 @@ async function start() {
 
   const client = createClient(cfg.token);
   client.me = await client.call("getMe");
+  if (client.me.can_read_all_group_messages === false) {
+    log.warn("Privacy mode is ON: in groups the bot only receives /commands. In BotFather use /setprivacy -> Disable, then remove and re-add the bot in each group, or make the bot a group admin.");
+  }
   if (cfg.setCommandMenu) await publishCommandMenu(client);
   const api = createApiWrapper(client);
   const adapter = createCommandAdapter({ api });
@@ -63,6 +69,11 @@ async function start() {
   };
 
   const onUpdate = async (update) => {
+    if (cfg.debug) {
+      const part = update.message || update.my_chat_member || update.message_reaction || {};
+      const text = update.message ? update.message.text || update.message.caption || "" : "";
+      log.info(`update ${update.update_id} chat=${part.chat ? `${part.chat.type}:${part.chat.id}` : "?"} text=${JSON.stringify(text.slice(0, 60))}`);
+    }
     const events = await adaptUpdate(update, ctx);
     for (const ev of events) {
       api._emit(ev);
@@ -79,10 +90,6 @@ async function start() {
   log.success(`Logged in as @${client.me.username} | commands loaded: ${global.commands ? global.commands.size : 0}`);
   return running;
 }
-
-/**
- * @returns {void}
- */
 function stop() {
   if (running) running.client.stop();
   running = null;
