@@ -1,15 +1,10 @@
 /**
- * TelegramBot/wrappers/apiWrapper.js
- * Makes a Telegram client look like the fca-nx `api` object so existing commands
- * (api.sendMessage, api.getUserInfo, api.unsendMessage, ...) work unchanged.
- *
- *  - Callback style AND promise style are both supported.
- *  - Unsupported fca methods (e.g. addUserToGroup) don't crash: they return a clear
- *    "not supported on Telegram" error through the callback / rejected promise.
- */
+* @Note Do Not Modified This File.
+* @TelegramBotApiWrapper
+*/
 const path = require("path");
 const {
-  MAX_CAPTION, log, makeMessageID, parseMessageID, splitText, readAttachment, sniffKind,
+  MAX_TEXT, MAX_CAPTION, log, makeMessageID, parseMessageID, splitText, readAttachment, sniffKind,
 } = require("../utils");
 
 const MEDIA = {
@@ -47,10 +42,10 @@ const userToInfo = (u) => ({
 });
 
 function createApiWrapper(client) {
-  const users = new Map();      // userId -> telegram user
-  const chats = new Map();      // chatId -> telegram chat
-  const members = new Map();    // chatId -> Set(userId) seen talking
-  const usernames = new Map();  // @username(lowercase) -> userId
+  const users = new Map();
+  const chats = new Map();
+  const members = new Map();
+  const usernames = new Map();
   const listeners = new Set();
   const warned = new Set();
 
@@ -59,8 +54,6 @@ function createApiWrapper(client) {
     warned.add(name);
     log.warn(text);
   };
-
-  /** Supports fn(...args, callback) and fn(...args) -> Promise */
   const dual = (fn) => (...args) => {
     if (typeof args[args.length - 1] === "function") {
       const cb = args.pop();
@@ -68,8 +61,6 @@ function createApiWrapper(client) {
     }
     return fn(...args);
   };
-
-  // ---------- sending ----------
   async function sendMedia(chatId, kind, file, caption, extra) {
     const attempt = (k) => {
       const [method, field] = MEDIA[k];
@@ -79,7 +70,7 @@ function createApiWrapper(client) {
       return fmt(await attempt(kind));
     } catch (e) {
       if (kind === "document" || e.code !== 400) throw e;
-      return fmt(await attempt("document")); // e.g. photo rejected -> send as file
+      return fmt(await attempt("document"));
     }
   }
 
@@ -125,8 +116,6 @@ function createApiWrapper(client) {
     const { carrier, ...info } = infos.find((i) => i.carrier) || infos[0];
     return info;
   }
-
-  /** fca signature: sendMessage(msg, threadID, [callback], [replyToMessageID]) */
   async function sendMessage(msg, threadID, cb, replyID) {
     if (typeof cb === "string" || typeof cb === "number") { replyID = cb; cb = null; }
     if (typeof cb !== "function") cb = null;
@@ -141,8 +130,6 @@ function createApiWrapper(client) {
       throw e;
     }
   }
-
-  // ---------- other fca methods ----------
   const getUserInfo = dual(async (ids) => {
     const out = {};
     for (const id of Array.isArray(ids) ? ids : [ids]) {
@@ -223,6 +210,31 @@ function createApiWrapper(client) {
       if (cb) cb(err); else throw err;
     }
   }
+  async function editMessage(text, messageID, threadID, cb) {
+    if (typeof threadID === "function") { cb = threadID; threadID = null; }
+    if (typeof cb !== "function") cb = null;
+    try {
+      const { chatId, id } = parseMessageID(messageID, threadID);
+      if (!chatId) throw new Error("editMessage: unknown chat for messageID");
+      let body = typeof text === "object" && text !== null ? String(text.body ?? "") : String(text ?? "");
+      if (body.length > MAX_TEXT) body = body.slice(0, MAX_TEXT - 1) + "…";
+      const target = { chat_id: chatId, message_id: id };
+      try {
+        await client.call("editMessageText", { ...target, text: body });
+      } catch (e) {
+        if (/message is not modified/i.test(e.message)) { /* same text, nothing to do */ }
+        else if (/no text in the message/i.test(e.message)) {
+          await client.call("editMessageCaption", { ...target, caption: body.slice(0, MAX_CAPTION) });
+        } else throw e;
+      }
+      const info = { messageID: makeMessageID(chatId, id), threadID: chatId };
+      if (cb) cb(null, info);
+      return info;
+    } catch (e) {
+      if (cb) { cb(e); return; }
+      throw e;
+    }
+  }
 
   const removeUserFromGroup = dual(async (userID, threadID) => {
     const p = { chat_id: String(threadID), user_id: Number(userID) };
@@ -269,6 +281,7 @@ function createApiWrapper(client) {
     getThreadInfo,
     getThreadList,
     unsendMessage,
+    editMessage,
     setMessageReaction,
     removeUserFromGroup,
     setTitle,
@@ -287,8 +300,6 @@ function createApiWrapper(client) {
     listen: (cb) => { listeners.add(cb); return () => listeners.delete(cb); },
     stopListening: () => listeners.clear(),
     isTelegram: true,
-
-    // internal hooks used by the event adapter
     _remember(chat, user) {
       if (chat) chats.set(String(chat.id), chat);
       if (user) {
