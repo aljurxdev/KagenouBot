@@ -1,4 +1,3 @@
-
 /**
 * @Note Do Not Modify This File.
 */
@@ -19,7 +18,15 @@ const styled = (headerText, bodyText, headerSymbol, footerText = "") => {
   } catch {}
   return `${headerSymbol} ${headerText}\n${bodyText}`;
 };
+
+/**
+ * @returns {Object}
+ */
 const tgConfig = () => (global.config && global.config.telegram) || {};
+
+function isTelegramOpen(command) {
+  return !!(command && command.config && command.config.TelegramRole === true);
+}
 function getRole(uid) {
   uid = String(uid);
   const t = tgConfig();
@@ -55,6 +62,10 @@ async function sendMessage(api, messageData) {
 }
 function createCommandAdapter({ api }) {
   const cfg = () => tgConfig();
+
+   /**
+   * @returns {Promise<boolean>} True when a handler consumed the reply
+   */
   async function routeReply(event) {
     const id = event.messageReply && event.messageReply.messageID;
     if (!id) return false;
@@ -162,7 +173,7 @@ function createCommandAdapter({ api }) {
     }
 
     const commandRole = (command.config && command.config.role) ?? command.role ?? 0;
-    if (userRole < commandRole) {
+    if (userRole < commandRole && !isTelegramOpen(command)) {
       return reply(styled("Permission Denied", "Only Moderators, VIPs, or higher can use this command.", "🛡️"));
     }
 
@@ -221,11 +232,11 @@ function createCommandAdapter({ api }) {
     }
   }
 
-  /**
+   /**
    * @type {Set<string>}
    */
   const recentJoin = new Set();
-  
+
   async function handleThreadEvent(event) {
     const botId = String(api.getCurrentUserID());
     const { threadID } = event;
@@ -307,9 +318,7 @@ function createCommandAdapter({ api }) {
     }
   }
 
-  /**
-   * Enrty 
-   * @param {import('../utils').FcaEvent} event
+   /**
    * @returns {Promise<void>}
    */
   async function handleEvent(event) {
@@ -341,4 +350,4 @@ function createCommandAdapter({ api }) {
   return { handleEvent, sendMessage: (d) => sendMessage(api, d), getRole };
 }
 
-module.exports = { createCommandAdapter, sendMessage, getRole };
+module.exports = { createCommandAdapter, sendMessage, getRole, isTelegramOpen };
