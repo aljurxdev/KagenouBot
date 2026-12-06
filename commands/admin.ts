@@ -8,6 +8,7 @@ const adminCommand: ShadowBot.Command = {
   config: {
     name: "admin",
     author: "Aljur pogoy",
+    role: 3,
     nonPrefix: false,
     description: "Manage admin list. Usage: #admin list | #admin add <uid> <role> | #admin remove <uid>",
   },
@@ -20,19 +21,6 @@ const adminCommand: ShadowBot.Command = {
     let moderators = Array.isArray(config.moderators) ? [...config.moderators] : [];
     let developers = Array.isArray(config.developers) ? [...config.developers] : [];
     const userId = String(senderID);
-    const isDeveloper = developers.includes(userId);
-    if (!isDeveloper) {
-      const errorMessage = AuroraBetaStyler.styleOutput({
-        headerText: "Error",
-        headerSymbol: "❌",
-        headerStyle: "bold",
-        bodyText: "Only developers can use this command.",
-        bodyStyle: "sansSerif",
-        footerText: "Developed by: **Aljur pogoy**",
-      });
-      return api.sendMessage(errorMessage, threadID, messageID);
-    }
-
     const args = body.split(" ").slice(1);
     const subCommand = args[0]?.toLowerCase();
     if (!subCommand || subCommand === "list") {
