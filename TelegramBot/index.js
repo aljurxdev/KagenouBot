@@ -4,13 +4,38 @@ const { createCommandAdapter } = require("./adapters/commandAdapter");
 const { adaptUpdate } = require("./adapters/eventAdapter");
 const { log } = require("./utils");
 
+/**
+ * @type {{api: Object, client: Object, adapter: Object, stop: Function}|null}
+ */
 let running = null;
+
+async function publishCommandMenu(client) {
+  const prefix = ((global.config && global.config.Prefix) || ["/"])[0];
+  if (prefix !== "/" || !global.commands) return;
+  const seen = new Set();
+  const list = [];
+  for (const [name, cmd] of global.commands) {
+    if (seen.has(cmd) || !/^[a-z0-9_]{1,32}$/.test(name)) continue;
+    seen.add(cmd);
+    const cfg = cmd.config || {};
+    if ((cfg.role ?? cmd.role ?? 0) > 0 || cfg.nsfw) continue;
+    const desc = [cfg.description, cmd.description].find((d) => typeof d === "string" && d.trim());
+    list.push({ command: name, description: (desc || "No description").trim().slice(0, 256) });
+  }
+  list.sort((a, b) => a.command.localeCompare(b.command));
+  try {
+    await client.call("setMyCommands", { commands: list.slice(0, 100) });
+  } catch (e) {
+    log.warn(`Could not set the command menu: ${e.message}`);
+  }
+}
 
 function readConfig() {
   const c = (global.config && global.config.telegram) || {};
   return {
     token: process.env.TELEGRAM_BOT_TOKEN || c.token || null,
     pollTimeout: c.pollTimeout || 30,
+    setCommandMenu: c.setCommandMenu !== false,
   };
 }
 
@@ -28,6 +53,7 @@ async function start() {
 
   const client = createClient(cfg.token);
   client.me = await client.call("getMe");
+  if (cfg.setCommandMenu) await publishCommandMenu(client);
   const api = createApiWrapper(client);
   const adapter = createCommandAdapter({ api });
   const ctx = {
@@ -45,7 +71,7 @@ async function start() {
   };
 
   client
-    .startPolling(onUpdate, { timeout: cfg.pollTimeout, allowedUpdates: ["message", "message_reaction"] })
+    .startPolling(onUpdate, { timeout: cfg.pollTimeout, allowedUpdates: ["message", "message_reaction", "my_chat_member"] })
     .catch((e) => log.error(`Polling stopped: ${e.message}`));
 
   global.telegramApi = api;
@@ -54,6 +80,9 @@ async function start() {
   return running;
 }
 
+/**
+ * @returns {void}
+ */
 function stop() {
   if (running) running.client.stop();
   running = null;
