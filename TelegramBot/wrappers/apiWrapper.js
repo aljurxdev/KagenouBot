@@ -1,7 +1,6 @@
-/** 
-* @Note Do Not Modfiy This File
+/**
+* @Note Do Not Modify This File.
 */
-
 const path = require("path");
 const {
   MAX_TEXT, MAX_CAPTION, log, makeMessageID, parseMessageID, toChatId, splitText, readAttachment, sniffKind,
@@ -14,11 +13,22 @@ const MEDIA = {
   animation: ["sendAnimation", "animation"],
   document: ["sendDocument", "document"],
 };
+
+/**
+ * @New Patched 
+ * Media kinds that Telegram allows in the same album. Animations cannot be in an album.
+ * @type {Record<string, string>}
+ */
+const ALBUM_GROUP = {
+  photo: "visual",
+  video: "visual",
+  audio: "audio",
+  document: "document",
+};
 const REACTION_MAP = {
   "✅": "👍", "✔": "👌", "❌": "👎", "😂": "🤣", "😆": "😁", "😮": "😱",
   "⏳": "🤔", "😠": "😡", "💖": "❤", "👍🏻": "👍",
 };
-
 const fmt = (r) => ({
   messageID: makeMessageID(r.chat.id, r.message_id),
   threadID: String(r.chat.id),
@@ -68,6 +78,33 @@ function createApiWrapper(client) {
       return fmt(await attempt("document"));
     }
   }
+  async function sendAlbum(chatId, items, caption, extra) {
+    const params = {
+      chat_id: chatId,
+      media: items.map((it, i) => ({
+        type: it.kind,
+        media: `attach://file${i}`,
+        ...(i === 0 && caption ? { caption } : {}),
+      })),
+      ...extra,
+    };
+    items.forEach((it, i) => { params[`file${i}`] = it.file; });
+    const sent = await client.call("sendMediaGroup", params);
+    return fmt(sent[0]);
+  }
+  async function sendBatch(chatId, items, caption, extra) {
+    if (items.length === 1) return [await sendMedia(chatId, items[0].kind, items[0].file, caption, extra)];
+    try {
+      return [await sendAlbum(chatId, items, caption, extra)];
+    } catch (e) {
+      if (e.code !== 400) throw e;
+      const out = [];
+      for (let i = 0; i < items.length; i++) {
+        out.push(await sendMedia(chatId, items[i].kind, items[i].file, i === 0 ? caption : undefined, i === 0 ? extra : {}));
+      }
+      return out;
+    }
+  }
   async function doSend(msg, threadID, replyID) {
     const chatId = toChatId(threadID);
     const m = typeof msg === "string" ? { body: msg } : msg || {};
@@ -91,14 +128,26 @@ function createApiWrapper(client) {
     const captionFits = body.length > 0 && body.length <= MAX_CAPTION;
     let bodySent = false;
 
+    const prepared = [];
     for (const att of atts) {
       const { buffer, hint } = await readAttachment(att);
       const { kind, ext } = sniffKind(buffer, hint);
-      const filename = (hint && path.basename(hint)) || `file${ext}`;
+      prepared.push({ kind, file: { buffer, filename: (hint && path.basename(hint)) || `file${ext}` } });
+    }
+
+    const batches = [];
+    for (const item of prepared) {
+      const last = batches[batches.length - 1];
+      const group = ALBUM_GROUP[item.kind];
+      if (last && group && last.group === group && last.items.length < 10) last.items.push(item);
+      else batches.push({ group, items: [item] });
+    }
+
+    for (const batch of batches) {
       const caption = !bodySent && captionFits ? body : undefined;
-      const sent = await sendMedia(chatId, kind, { buffer, filename }, caption, withReply());
+      const sent = await sendBatch(chatId, batch.items, caption, withReply());
       if (caption) bodySent = true;
-      infos.push({ ...sent, carrier: !!caption });
+      infos.push(...sent.map((s, i) => ({ ...s, carrier: !!caption && i === 0 })));
     }
     if (body && !bodySent) {
       for (const chunk of splitText(body)) {
@@ -124,6 +173,23 @@ function createApiWrapper(client) {
       throw e;
     }
   }
+
+ /**
+   * @New Media Group Wrapper
+   * @param {Array<any>} media
+   * @param {string|number} threadID
+   * @param {((err: Error|null, info?: import('../utils').SendInfo) => void)|string|number|null} [cb]
+   * @param {string|number} [replyID]
+   * @returns {Promise<import('../utils').SendInfo|undefined>}
+   */
+  const sendMediaGroup = (media, threadID, cb, replyID) => {
+    const list = Array.isArray(media) ? media : [media];
+    const first = list[0];
+    const body = first && typeof first === "object" && !Buffer.isBuffer(first) && first.caption ? first.caption : "";
+    const attachment = list.map((m) => (m && typeof m === "object" && !Buffer.isBuffer(m) && m.media !== undefined ? m.media : m));
+    return sendMessage({ body, attachment }, threadID, cb, replyID);
+  };
+
   const getUserInfo = dual(async (ids) => {
     const out = {};
     for (const id of Array.isArray(ids) ? ids : [ids]) {
@@ -261,11 +327,11 @@ function createApiWrapper(client) {
   };
 
   /**
-   * fca-compatible method table.
    * @type {Object}
    */
   const api = {
     sendMessage,
+    sendMediaGroup,
     getUserInfo,
     getThreadInfo,
     getThreadList,
