@@ -3,7 +3,7 @@ import axios from 'axios';
 
 const API_URL = 'https://betadash-api-swordslush-production.up.railway.app/carbon';
 const DEFAULT_THEME = 'vscode-dark';
-const MAX_CODE_LENGTH = 2000;
+const MAX_CODE_LENGTH = 10000;
 const THEMES = [
   '3024-night', 'a11y-dark', 'blackboard', 'base16-dark', 'base16-light', 'cobalt', 'dracula',
   'duotone-dark', 'duotone-earth', 'duotone-forest', 'duotone-light', 'duotone-sea', 'duotone-space',
