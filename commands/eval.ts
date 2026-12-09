@@ -96,7 +96,6 @@ const evalCommand: ShadowBot.Command = {
       senderID,
       db,
       usersData,
-      admins,
       context: ctx,
       console: fakeConsole,
       global,
