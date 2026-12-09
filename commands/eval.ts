@@ -33,10 +33,7 @@ const evalCommand: ShadowBot.Command = {
     author: "Aljur pogoy",
     description: "Run JavaScript inside the bot. Developer only.",
     usage: "/eval <code>",
-    category: "System",
-    role: 4,
-    cooldown: 0,
-    nonPrefix: false,
+    role: 3,
   },
   run: async (context: ShadowBot.CommandContext) => {
     /** @type {any} */
