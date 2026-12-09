@@ -1,10 +1,10 @@
-/**
-* @Note Do Not Modify This File.
-* @TelegramBotApiWrapper
+/** 
+* @Note Do Not Modfiy This File
 */
+
 const path = require("path");
 const {
-  MAX_TEXT, MAX_CAPTION, log, makeMessageID, parseMessageID, splitText, readAttachment, sniffKind,
+  MAX_TEXT, MAX_CAPTION, log, makeMessageID, parseMessageID, toChatId, splitText, readAttachment, sniffKind,
 } = require("../utils");
 
 const MEDIA = {
@@ -24,7 +24,6 @@ const fmt = (r) => ({
   threadID: String(r.chat.id),
   timestamp: Date.now(),
 });
-
 const userToInfo = (u) => ({
   id: String(u.id),
   name: [u.first_name, u.last_name].filter(Boolean).join(" ") || u.username || String(u.id),
@@ -38,7 +37,6 @@ const userToInfo = (u) => ({
   isBirthday: false,
   thumbSrc: null,
 });
-
 function createApiWrapper(client) {
   const users = new Map();
   const chats = new Map();
@@ -46,7 +44,6 @@ function createApiWrapper(client) {
   const usernames = new Map();
   const listeners = new Set();
   const warned = new Set();
-
   const warnOnce = (name, text) => {
     if (warned.has(name)) return;
     warned.add(name);
@@ -71,9 +68,8 @@ function createApiWrapper(client) {
       return fmt(await attempt("document"));
     }
   }
-
   async function doSend(msg, threadID, replyID) {
-    const chatId = String(threadID);
+    const chatId = toChatId(threadID);
     const m = typeof msg === "string" ? { body: msg } : msg || {};
     let body = m.body != null ? String(m.body) : "";
     if (m.url) body = body ? `${body}\n${m.url}` : String(m.url);
@@ -82,7 +78,7 @@ function createApiWrapper(client) {
     let replyTo = null;
     if (replyID != null && replyID !== "") {
       const p = parseMessageID(replyID, chatId);
-      if (String(p.chatId) === chatId && Number.isFinite(p.id)) replyTo = p.id;
+      if (String(p.chatId) === chatId && Number.isInteger(p.id) && p.id > 0 && p.id <= 2147483647) replyTo = p.id;
     }
     let replyUsed = false;
     const withReply = () => {
@@ -145,9 +141,8 @@ function createApiWrapper(client) {
     }
     return out;
   });
-
   const getThreadInfo = dual(async (threadID) => {
-    const chatId = String(threadID);
+    const chatId = toChatId(threadID);
     const chat = await client.call("getChat", { chat_id: chatId });
     chats.set(chatId, chat);
     const isGroup = chat.type !== "private";
@@ -176,7 +171,6 @@ function createApiWrapper(client) {
       imageSrc: null,
     };
   });
-
   const getThreadList = dual(async (limit = 20) =>
     [...chats.values()].slice(-limit).reverse().map((c) => ({
       threadID: String(c.id),
@@ -184,13 +178,11 @@ function createApiWrapper(client) {
       isGroup: c.type !== "private",
     }))
   );
-
   const unsendMessage = dual(async (messageID, threadID) => {
     const { chatId, id } = parseMessageID(messageID, threadID);
     if (!chatId) throw new Error("unsendMessage: unknown chat for messageID");
     await client.call("deleteMessage", { chat_id: chatId, message_id: id });
   });
-
   async function setMessageReaction(reaction, messageID, cb) {
     if (typeof cb !== "function") cb = null;
     try {
@@ -220,10 +212,11 @@ function createApiWrapper(client) {
       try {
         await client.call("editMessageText", { ...target, text: body });
       } catch (e) {
-        if (/message is not modified/i.test(e.message)) { /* same text, nothing to do */ }
-        else if (/no text in the message/i.test(e.message)) {
+        if (/no text in the message/i.test(e.message)) {
           await client.call("editMessageCaption", { ...target, caption: body.slice(0, MAX_CAPTION) });
-        } else throw e;
+        } else if (!/message is not modified/i.test(e.message)) {
+          throw e;
+        }
       }
       const info = { messageID: makeMessageID(chatId, id), threadID: chatId };
       if (cb) cb(null, info);
@@ -233,17 +226,14 @@ function createApiWrapper(client) {
       throw e;
     }
   }
-
   const removeUserFromGroup = dual(async (userID, threadID) => {
     const p = { chat_id: String(threadID), user_id: Number(userID) };
     await client.call("banChatMember", p);
-    await client.call("unbanChatMember", { ...p, only_if_banned: true }); // kick, not permanent ban
+    await client.call("unbanChatMember", { ...p, only_if_banned: true });
   });
-
   const setTitle = dual(async (title, threadID) => {
     await client.call("setChatTitle", { chat_id: String(threadID), title: String(title) });
   });
-
   const changeAdminStatus = dual(async (threadID, adminIDs, adminStatus) => {
     const s = !!adminStatus;
     for (const id of Array.isArray(adminIDs) ? adminIDs : [adminIDs]) {
@@ -254,18 +244,15 @@ function createApiWrapper(client) {
       });
     }
   });
-
   const changeGroupImage = dual(async (image, threadID) => {
     const { buffer } = await readAttachment(image);
     await client.call("setChatPhoto", { chat_id: String(threadID), photo: { buffer, filename: "photo.jpg" } });
   });
-
   const sendTypingIndicator = (threadID, cb) => {
     client.call("sendChatAction", { chat_id: String(threadID), action: "typing" }).catch(() => {});
     if (typeof cb === "function") cb(null);
     return () => {};
   };
-
   const noop = (name, text) => (...args) => {
     if (text) warnOnce(name, text);
     const cb = args.find((a) => typeof a === "function");
@@ -273,6 +260,10 @@ function createApiWrapper(client) {
     return Promise.resolve(null);
   };
 
+  /**
+   * fca-compatible method table.
+   * @type {Object}
+   */
   const api = {
     sendMessage,
     getUserInfo,
