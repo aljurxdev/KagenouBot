@@ -1,37 +1,73 @@
 /**
- * TelegramBot/utils.js
- * Small shared helpers: logging, ID encoding, text splitting, attachment reading.
- */
+* @Note Do Not Modify This File.
+*/
+
 const fs = require("fs");
 const path = require("path");
 
-const MAX_TEXT = 4096;
-const MAX_CAPTION = 1024;
+/**
+ * @NOTE JSDoc Annotation by Jacob Arcken and Aljurx
+ *
+ * @typedef {Object} FcaAttachment
+ * @property {string} type photo | video | audio | file | animated_image | sticker
+ * @property {string} ID Telegram file_id.
+ * @property {string|null} url Download URL (contains the bot token).
+ * @property {string} name
+ * @property {string} filename
+ * @property {string} mimeType
+ * @property {number} fileSize
+ *
+ * @typedef {Object} FcaEvent
+ * @property {"message"|"message_reply"|"message_reaction"|"event"} type
+ * @property {string} threadID Telegram chat ID.
+ * @property {string} messageID Composite "<chatId>:<message_id>".
+ * @property {string} senderID Telegram user ID.
+ * @property {string} [body]
+ * @property {boolean} [isGroup]
+ * @property {FcaAttachment[]} [attachments]
+ * @property {Object<string,string>} [mentions] Map of user ID to mention text.
+ * @property {FcaEvent} [messageReply] The message being replied to.
+ * @property {string} [reaction] Emoji of a message_reaction event.
+ * @property {string} [logMessageType] log:subscribe | log:unsubscribe | log:thread-name | log:migrate
+ * @property {Object} [logMessageData]
+ * @property {"telegram"} [platform]
+ * @property {Object} [telegram] Raw Telegram payload.
+ *
+ * @typedef {Object} SendInfo
+ * @property {string} messageID Composite message ID of the sent message.
+ * @property {string} threadID
+ * @property {number} timestamp
+ */
 
+/**
+ *
+ * @type {number}
+ */
+const MAX_TEXT = 4096;
+/**
+ * @type {number}
+ */
+const MAX_CAPTION = 1024;
 const wrapLog = (level, fallback) => (msg) =>
   global.log && global.log[level] ? global.log[level](`[Telegram] ${msg}`) : console[fallback]("[Telegram]", msg);
-
 const log = {
   info: wrapLog("info", "log"),
   warn: wrapLog("warn", "warn"),
   error: wrapLog("error", "error"),
   success: wrapLog("success", "log"),
 };
-
-/**
- * Telegram message_ids are only unique per chat, but KagenouBot keys its reply and
- * reaction handlers by messageID alone. So every messageID on the Telegram side is
- * "<chatId>:<message_id>".
- */
 const makeMessageID = (chatId, id) => `${chatId}:${id}`;
-
 function parseMessageID(messageID, fallbackChat) {
   const s = String(messageID);
   const i = s.lastIndexOf(":");
   if (i > 0) return { chatId: s.slice(0, i), id: Number(s.slice(i + 1)) };
   return { chatId: fallbackChat != null ? String(fallbackChat) : null, id: Number(s) };
 }
-
+function toChatId(threadID) {
+  const s = String(threadID);
+  const i = s.lastIndexOf(":");
+  return i > 0 ? s.slice(0, i) : s;
+}
 function splitText(text, max = MAX_TEXT) {
   const out = [];
   let rest = String(text);
@@ -45,8 +81,6 @@ function splitText(text, max = MAX_TEXT) {
   if (rest.length) out.push(rest);
   return out;
 }
-
-/** Turns a Buffer / stream / file path / URL into { buffer, hint } */
 async function readAttachment(att) {
   if (Buffer.isBuffer(att)) return { buffer: att, hint: "" };
   if (att && typeof att.pipe === "function") {
@@ -73,8 +107,6 @@ const EXT_KIND = {
   ".mp4": "video", ".mov": "video", ".mkv": "video", ".webm": "video",
   ".mp3": "audio", ".m4a": "audio", ".wav": "audio", ".ogg": "audio", ".flac": "audio",
 };
-
-/** Decides which Telegram send method fits (by extension first, then magic bytes). */
 function sniffKind(buf, hint = "") {
   const ext = path.extname(hint).toLowerCase();
   if (EXT_KIND[ext]) return { kind: EXT_KIND[ext], ext };
@@ -92,5 +124,5 @@ function sniffKind(buf, hint = "") {
 
 module.exports = {
   MAX_TEXT, MAX_CAPTION, log,
-  makeMessageID, parseMessageID, splitText, readAttachment, sniffKind,
+  makeMessageID, parseMessageID, toChatId, splitText, readAttachment, sniffKind,
 };
