@@ -2,7 +2,7 @@ import axios from 'axios';
 import AuroraBetaStyler from '@aurora/styler';
 
 const NVIDIA_URL = 'https://integrate.api.nvidia.com/v1/chat/completions';
-const NVIDIA_MODEL = 'mistralai/mistral-large-4-1t-a52b';
+const NVIDIA_MODEL = 'thinkingmachines/inkling-2-mini';
 const MAX_HISTORY = 10;
 const histories = new Map<string, { role: 'user' | 'assistant'; content: string }[]>();
 
