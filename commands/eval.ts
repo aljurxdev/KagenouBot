@@ -1,6 +1,6 @@
 
 import util from "util";
-
+import path from "path";
 /**
  * Generated asynchronous functions.
  *
@@ -101,6 +101,7 @@ const evalCommand: ShadowBot.Command = {
       global,
       process,
       require: typeof require !== "undefined" ? require : undefined,
+      styler: require(path.join(process.cwd(), "core", "plugins", "aurora-beta-styler.js")),
       sleep: (ms: number): Promise<void> =>
         new Promise((resolve) => setTimeout(resolve, ms)),
       send: (text: any) => api.sendMessage(String(text), threadID),
