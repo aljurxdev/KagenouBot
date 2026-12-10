@@ -27,7 +27,7 @@
     "-"
   ],
   "DiscordMode": false,
-  "TelegramMode": true,
+  "TelegramMode": false,
   "telegram": {
   "admins": ["5555399762"],
   "moderators": ["5555399762"],
